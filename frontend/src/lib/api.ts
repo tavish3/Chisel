@@ -1,4 +1,21 @@
-import type { HealthResponse, LoginRequest, RegisterRequest, User } from "./types";
+import type {
+  HealthResponse,
+  LoginRequest,
+  PresetsResponse,
+  RegisterRequest,
+  ResumeItem,
+  ResumeSessionResponse,
+  SessionCreatedResponse,
+  SessionCreatePayload,
+  SessionDetailResponse,
+  SessionListResponse,
+  SseCoachFeedbackEvent,
+  SseDoneEvent,
+  SseInterviewerTextEvent,
+  SseSessionEndedEvent,
+  SseTranscriptEvent,
+  User,
+} from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -60,6 +77,118 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   return parsed as T;
 }
 
+export interface LiveSseHandlers {
+  onTranscript?: (event: SseTranscriptEvent) => void;
+  onCoachFeedback?: (event: SseCoachFeedbackEvent) => void;
+  onInterviewerText?: (event: SseInterviewerTextEvent) => void;
+  onSessionEnded?: (event: SseSessionEndedEvent) => void;
+  onDone?: (event: SseDoneEvent) => void;
+}
+
+function dispatchSseFrame(rawFrame: string, handlers: LiveSseHandlers): void {
+  const lines = rawFrame.split("\n");
+  let eventName = "message";
+  const dataLines: string[] = [];
+
+  for (const line of lines) {
+    if (!line || line.startsWith(":")) {
+      continue;
+    }
+    if (line.startsWith("event:")) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+
+  if (dataLines.length === 0) {
+    return;
+  }
+
+  const dataStr = dataLines.join("\n");
+  const parsed = JSON.parse(dataStr) as unknown;
+
+  switch (eventName) {
+    case "transcript":
+      handlers.onTranscript?.(parsed as SseTranscriptEvent);
+      break;
+    case "coach_feedback":
+      handlers.onCoachFeedback?.(parsed as SseCoachFeedbackEvent);
+      break;
+    case "interviewer_text":
+      handlers.onInterviewerText?.(parsed as SseInterviewerTextEvent);
+      break;
+    case "session_ended":
+      handlers.onSessionEnded?.(parsed as SseSessionEndedEvent);
+      break;
+    case "done":
+      handlers.onDone?.(parsed as SseDoneEvent);
+      break;
+    default:
+      break;
+  }
+}
+
+export async function streamPostSse(
+  path: string,
+  body: BodyInit | undefined,
+  handlers: LiveSseHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(path, {
+    method: "POST",
+    body,
+    credentials: "same-origin",
+    signal,
+  });
+
+  if (!response.ok) {
+    const contentType = response.headers.get("content-type") ?? "";
+    const parsed = contentType.includes("application/json")
+      ? await response.json()
+      : await response.text();
+    const detail =
+      typeof parsed === "object" && parsed !== null && "detail" in parsed
+        ? (parsed as { detail: unknown }).detail
+        : parsed;
+    const message =
+      typeof detail === "string"
+        ? detail
+        : `Request failed with status ${response.status}`;
+    throw new ApiError(response.status, message, detail);
+  }
+
+  if (!response.body) {
+    throw new Error("Streaming response body missing");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      if (frame.trim()) {
+        dispatchSseFrame(frame, handlers);
+      }
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
+
+  const tail = buffer + decoder.decode();
+  if (tail.trim()) {
+    dispatchSseFrame(tail.replace(/\r\n/g, "\n").replace(/\r/g, "\n"), handlers);
+  }
+}
+
 export const authApi = {
   me: () => apiFetch<User>("/api/auth/me"),
   login: (payload: LoginRequest) =>
@@ -72,4 +201,44 @@ export const authApi = {
 
 export const healthApi = {
   check: () => apiFetch<HealthResponse>("/api/health"),
+};
+
+export const presetsApi = {
+  list: () => apiFetch<PresetsResponse>("/api/presets"),
+};
+
+export const resumesApi = {
+  list: () => apiFetch<ResumeItem[]>("/api/resumes"),
+  upload: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return apiFetch<ResumeItem>("/api/resumes/upload", { method: "POST", body: form });
+  },
+  remove: (id: string) => apiFetch<void>(`/api/resumes/${id}`, { method: "DELETE" }),
+};
+
+export const sessionsApi = {
+  create: (payload: SessionCreatePayload) =>
+    apiFetch<SessionCreatedResponse>("/api/sessions", { method: "POST", body: payload }),
+  list: (params?: { status?: string; page?: number; limit?: number }) => {
+    const search = new URLSearchParams();
+    if (params?.status) search.set("status", params.status);
+    if (params?.page) search.set("page", String(params.page));
+    if (params?.limit) search.set("limit", String(params.limit));
+    const qs = search.toString();
+    return apiFetch<SessionListResponse>(`/api/sessions${qs ? `?${qs}` : ""}`);
+  },
+  get: (id: string) => apiFetch<SessionDetailResponse>(`/api/sessions/${id}`),
+  pause: (id: string) =>
+    apiFetch<{ status: string }>(`/api/sessions/${id}/pause`, { method: "POST" }),
+  resume: (id: string) =>
+    apiFetch<ResumeSessionResponse>(`/api/sessions/${id}/resume`, { method: "POST" }),
+  startStream: (id: string, handlers: LiveSseHandlers, signal?: AbortSignal) =>
+    streamPostSse(`/api/sessions/${id}/start`, undefined, handlers, signal),
+  turnStream: (
+    id: string,
+    formData: FormData,
+    handlers: LiveSseHandlers,
+    signal?: AbortSignal,
+  ) => streamPostSse(`/api/sessions/${id}/turn`, formData, handlers, signal),
 };
