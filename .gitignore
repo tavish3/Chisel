@@ -1,0 +1,14 @@
+storage/
+.env
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+.DS_Store
+plan.md
+spec.md

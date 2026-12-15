@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #FAF8F4;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F2EFE9;
+  --ink-primary: #161615;
+  --ink-secondary: #5C5A54;
+  --border-hairline: #E5E0D6;
+  --accent-primary: #C2412D;
+  --signal-green: #246A47;
+  --signal-green-bg: #E9F5EE;
+  --signal-amber: #9A6315;
+  --signal-amber-bg: #FDF4E3;
+  --signal-red: #A62C2B;
+  --signal-red-bg: #FCECEB;
+}
+
+@theme {
+  --color-canvas: #FAF8F4;
+  --color-surface: #FFFFFF;
+  --color-subtle: #F2EFE9;
+  --color-ink-primary: #161615;
+  --color-ink-secondary: #5C5A54;
+  --color-hairline: #E5E0D6;
+  --color-accent-primary: #C2412D;
+  --color-signal-green: #246A47;
+  --color-signal-green-bg: #E9F5EE;
+  --color-signal-amber: #9A6315;
+  --color-signal-amber-bg: #FDF4E3;
+  --color-signal-red: #A62C2B;
+  --color-signal-red-bg: #FCECEB;
+
+  --font-serif: "Instrument Serif", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  .font-editorial {
+    font-family: "Instrument Serif", Georgia, serif;
+    letter-spacing: -0.015em;
+  }
+
+  code,
+  pre,
+  .font-mono-tabular {
+    font-family: "JetBrains Mono", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}

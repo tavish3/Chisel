@@ -1,0 +1,50 @@
+[project]
+name = "chisel-backend"
+version = "0.1.0"
+description = "Chisel AI-Based Self-Interview System Backend"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic-settings",
+    "pydantic[email]",
+    "sqlalchemy[asyncio]",
+    "asyncpg",
+    "alembic",
+    "psycopg[binary]",
+    "psycopg-pool",
+    "langgraph>=1.3.3",
+    "langgraph-checkpoint-postgres>=3.3.0",
+    "langchain",
+    "langchain-google-genai>=4.6.0",
+    "google-genai>=3.8.0",
+    "sse-starlette",
+    "PyJWT",
+    "pwdlib[argon2]",
+    "python-multipart",
+    "python-docx",
+]
+
+[dependency-groups]
+dev = [
+    "ruff",
+    "pytest",
+    "pytest-asyncio",
+    "httpx",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
