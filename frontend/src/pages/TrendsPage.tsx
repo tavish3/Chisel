@@ -17,7 +17,7 @@ import { PageShell } from "../components/layout/PageShell";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
-import { Pagination } from "../components/ui/pagination";
+import { Pagination, usePaginationScroll } from "../components/ui/pagination";
 import { cn } from "../components/ui/utils";
 import { analyticsApi, checklistApi, dedupeRoleOptions, sessionsApi } from "../lib/api";
 import type { EvalMode, RoundType, TrendDirection, User } from "../lib/types";
@@ -263,6 +263,7 @@ export function TrendsPage({ user }: PageProps) {
   const completedChecklistCount = checklist.filter((i) => i.is_completed).length;
   const totalChecklistPages = Math.max(1, Math.ceil(checklist.length / CHECKLIST_PAGE_SIZE));
   const safeChecklistPage = Math.min(checklistPage, totalChecklistPages);
+  const { requestScrollForPage, cancelPendingScroll } = usePaginationScroll(safeChecklistPage);
   const pagedChecklist = useMemo(
     () =>
       checklist.slice(
@@ -337,6 +338,7 @@ export function TrendsPage({ user }: PageProps) {
               value={selectedRole}
               onChange={(e) => {
                 setSelectedRole(e.target.value);
+                cancelPendingScroll();
                 setChecklistPage(1);
               }}
               className="h-9 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs text-[var(--ink-primary)] focus-visible:outline-none focus-visible:border-[var(--ink-primary)]"
@@ -676,7 +678,10 @@ export function TrendsPage({ user }: PageProps) {
             <Pagination
               page={safeChecklistPage}
               totalPages={totalChecklistPages}
-              onPageChange={setChecklistPage}
+              onPageChange={(nextPage) => {
+                requestScrollForPage(nextPage);
+                setChecklistPage(nextPage);
+              }}
               labelPrefix={`${checklist.length} items`}
               className="border-t border-[var(--border-hairline)] px-6 py-3"
             />

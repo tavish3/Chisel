@@ -7,7 +7,7 @@ import { Button } from "../components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
-import { Pagination } from "../components/ui/pagination";
+import { Pagination, usePaginationScroll } from "../components/ui/pagination";
 import { cn } from "../components/ui/utils";
 import { ApiError, storiesApi } from "../lib/api";
 import type { StoryBankEntry, User } from "../lib/types";
@@ -319,6 +319,7 @@ export function StoryBankPage({ user }: PageProps) {
       setNewTags("");
       setFormError(null);
       setDrawerOpen(false);
+      cancelPendingScroll();
       setPage(1);
       void queryClient.invalidateQueries({ queryKey: ["stories"] });
     },
@@ -356,6 +357,7 @@ export function StoryBankPage({ user }: PageProps) {
 
   const totalPages = Math.max(1, Math.ceil(stories.length / STORY_PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
+  const { requestScrollForPage, cancelPendingScroll } = usePaginationScroll(safePage);
   const pagedStories = useMemo(
     () => stories.slice((safePage - 1) * STORY_PAGE_SIZE, safePage * STORY_PAGE_SIZE),
     [stories, safePage],
@@ -505,6 +507,7 @@ export function StoryBankPage({ user }: PageProps) {
           <button
             type="button"
             onClick={() => {
+              cancelPendingScroll();
               setSelectedTag("");
               setPage(1);
             }}
@@ -524,6 +527,7 @@ export function StoryBankPage({ user }: PageProps) {
                 key={tag}
                 type="button"
                 onClick={() => {
+                  cancelPendingScroll();
                   setSelectedTag(active ? "" : tag);
                   setPage(1);
                 }}
@@ -577,7 +581,10 @@ export function StoryBankPage({ user }: PageProps) {
             <Pagination
               page={safePage}
               totalPages={totalPages}
-              onPageChange={setPage}
+              onPageChange={(nextPage) => {
+                requestScrollForPage(nextPage);
+                setPage(nextPage);
+              }}
               labelPrefix={`${stories.length} stories`}
             />
           </div>

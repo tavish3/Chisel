@@ -167,7 +167,10 @@ function renderWithRoute(initialPath: string, element: React.ReactNode, routePat
 }
 
 describe("Phase 5 Frontend Pages", () => {
+  let scrollToSpy: ReturnType<typeof vi.spyOn>;
+
   beforeEach(() => {
+    scrollToSpy = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -348,24 +351,167 @@ describe("Phase 5 Frontend Pages", () => {
     // 1. HistoryPage uses 10/page (12 total -> 2 pages)
     renderWithRoute("/history", <HistoryPage user={TEST_USER} />, "/history");
     expect(await screen.findByText(/Page 1 of 2/i)).toBeTruthy();
+    expect(scrollToSpy).not.toHaveBeenCalled();
     cleanup();
 
-    // 2. StoryBankPage uses 5/page (6 stories -> 5 on page 1, 1 on page 2)
+    // 2. StoryBankPage uses 5/page (6 stories -> 5 on page 1, 1 on page 2) + scrolls on Next/Prev
     renderWithRoute("/stories", <StoryBankPage user={TEST_USER} />, "/stories");
     expect(await screen.findByTestId("story-card-st-1")).toBeTruthy();
     expect(screen.queryByTestId("story-card-st-6")).toBeNull();
+    expect(scrollToSpy).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
     expect(await screen.findByTestId("story-card-st-6")).toBeTruthy();
     expect(screen.queryByTestId("story-card-st-1")).toBeNull();
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /^Previous$/i }));
+    expect(await screen.findByTestId("story-card-st-1")).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalledTimes(2);
     cleanup();
 
-    // 3. TrendsPage Role Study Checklist uses 10/page (11 items -> 10 on page 1, 1 on page 2)
+    // 3. TrendsPage Role Study Checklist uses 10/page (11 items -> 10 on page 1, 1 on page 2) + scrolls
+    scrollToSpy.mockClear();
     renderWithRoute("/trends", <TrendsPage user={TEST_USER} />, "/trends");
     expect(await screen.findByTestId("checklist-item-chk-1")).toBeTruthy();
     expect(screen.queryByTestId("checklist-item-chk-11")).toBeNull();
+    expect(scrollToSpy).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
     expect(await screen.findByTestId("checklist-item-chk-11")).toBeTruthy();
     expect(screen.queryByTestId("checklist-item-chk-1")).toBeNull();
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /^Previous$/i }));
+    expect(await screen.findByTestId("checklist-item-chk-1")).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("HistoryPage advances cleanly across uncached pages without snapping to page 1 and scrolls to bottom after render", async () => {
+    let totalCount = 21;
+    let resolveDeferredPage2: ((val: { items: SessionSummary[]; total: number }) => void) | null =
+      null;
+    let resolveDeferredPage3: ((val: { items: SessionSummary[]; total: number }) => void) | null =
+      null;
+
+    const makePageItems = (page: number, count: number) =>
+      Array.from({ length: count }, (_, idx) =>
+        makeSessionSummary({
+          id: `sess-p${page}-${idx + 1}`,
+          title: `Session P${page}-${idx + 1}`,
+        }),
+      );
+
+    vi.spyOn(sessionsApi, "list").mockImplementation((params) => {
+      if (params?.limit === 100) {
+        return Promise.resolve({
+          items: [makeSessionSummary({ id: "sess-cat-1", target_role: "Backend Engineer" })],
+          total: totalCount,
+        });
+      }
+      const p = params?.page ?? 1;
+      if (p === 1) {
+        return Promise.resolve({ items: makePageItems(1, 10), total: totalCount });
+      }
+      if (p === 2) {
+        return new Promise((resolve) => {
+          resolveDeferredPage2 = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveDeferredPage3 = resolve;
+      });
+    });
+    vi.spyOn(sessionsApi, "remove").mockImplementation(async () => {
+      totalCount = 20;
+    });
+
+    renderWithRoute("/history", <HistoryPage user={TEST_USER} />, "/history");
+
+    expect(await screen.findByTestId("history-row-sess-p1-1")).toBeTruthy();
+    expect(screen.getByText(/Page 1 of 3/i)).toBeTruthy();
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    // First visit: click Next to uncached Page 2 (async pending) -> must NOT snap back to Page 1
+    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
+    await waitFor(() => {
+      expect(resolveDeferredPage2).not.toBeNull();
+    });
+    expect(screen.getByText(/Page 2 of 3/i)).toBeTruthy();
+    // Should not scroll before Page 2 rows have actually arrived
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    resolveDeferredPage2!({ items: makePageItems(2, 10), total: totalCount });
+    expect(await screen.findByTestId("history-row-sess-p2-1")).toBeTruthy();
+    expect(screen.getByText(/Page 2 of 3/i)).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+
+    // Click Next to uncached Page 3 -> must NOT reset to Page 1
+    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
+    await waitFor(() => {
+      expect(resolveDeferredPage3).not.toBeNull();
+    });
+    expect(screen.getByText(/Page 3 of 3/i)).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+
+    resolveDeferredPage3!({ items: makePageItems(3, 1), total: totalCount });
+    expect(await screen.findByTestId("history-row-sess-p3-1")).toBeTruthy();
+    expect(screen.getByText(/Page 3 of 3/i)).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalledTimes(2);
+
+    // Click Previous from shorter Page 3 back to cached Page 2 -> renders Page 2 and scrolls
+    fireEvent.click(screen.getByRole("button", { name: /^Previous$/i }));
+    expect(await screen.findByTestId("history-row-sess-p2-1")).toBeTruthy();
+    expect(screen.getByText(/Page 2 of 3/i)).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalledTimes(3);
+
+    // Changing filter resets to Page 1 without scrolling to bottom
+    fireEvent.change(screen.getByLabelText(/Filter by eval mode/i), {
+      target: { value: "exam" },
+    });
+    expect(await screen.findByText(/Page 1 of 3/i)).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("HistoryPage clamps back cleanly when deleting the last item on the final page", async () => {
+    let totalCount = 11;
+    vi.spyOn(sessionsApi, "list").mockImplementation((params) => {
+      if (params?.limit === 100) {
+        return Promise.resolve({
+          items: [makeSessionSummary({ id: "sess-cat-1" })],
+          total: totalCount,
+        });
+      }
+      const p = params?.page ?? 1;
+      if (p === 1) {
+        return Promise.resolve({
+          items: Array.from({ length: 10 }, (_, idx) =>
+            makeSessionSummary({ id: `sess-p1-${idx + 1}` }),
+          ),
+          total: totalCount,
+        });
+      }
+      if (totalCount > 10) {
+        return Promise.resolve({
+          items: [makeSessionSummary({ id: "sess-p2-1", title: "Last Item" })],
+          total: totalCount,
+        });
+      }
+      return Promise.resolve({ items: [], total: totalCount });
+    });
+    vi.spyOn(sessionsApi, "remove").mockImplementation(async () => {
+      totalCount = 10;
+    });
+
+    renderWithRoute("/history", <HistoryPage user={TEST_USER} />, "/history");
+
+    expect(await screen.findByText(/Page 1 of 2/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
+
+    const lastRow = await screen.findByTestId("history-row-sess-p2-1");
+    expect(screen.getByText(/Page 2 of 2/i)).toBeTruthy();
+
+    fireEvent.click(within(lastRow).getByRole("button", { name: /^Delete$/i }));
+    fireEvent.click(within(lastRow).getByRole("button", { name: /^Confirm$/i }));
+
+    expect(await screen.findByTestId("history-row-sess-p1-1")).toBeTruthy();
+    expect(screen.queryByText(/Page 2 of 2/i)).toBeNull();
   });
 
   it("StoryBankPage supports tag filtering and New Story creation", async () => {

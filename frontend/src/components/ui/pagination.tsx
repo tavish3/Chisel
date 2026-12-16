@@ -1,5 +1,47 @@
+import { useCallback, useLayoutEffect, useRef } from "react";
+
 import { Button } from "./button";
 import { cn } from "./utils";
+
+export function scrollPageToBottom(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return;
+  }
+  const targetTop = Math.max(
+    document.body?.scrollHeight ?? 0,
+    document.documentElement?.scrollHeight ?? 0,
+  );
+  if (typeof window.scrollTo === "function") {
+    window.scrollTo({ top: targetTop, behavior: "auto" });
+  }
+}
+
+export function usePaginationScroll(
+  page: number,
+  isReady = true,
+): {
+  requestScrollForPage: (nextPage: number) => void;
+  cancelPendingScroll: () => void;
+} {
+  const pendingPageRef = useRef<number | null>(null);
+
+  const requestScrollForPage = useCallback((nextPage: number) => {
+    pendingPageRef.current = nextPage;
+  }, []);
+
+  const cancelPendingScroll = useCallback(() => {
+    pendingPageRef.current = null;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (isReady && pendingPageRef.current === page) {
+      pendingPageRef.current = null;
+      scrollPageToBottom();
+    }
+  }, [page, isReady]);
+
+  return { requestScrollForPage, cancelPendingScroll };
+}
 
 interface PaginationProps {
   page: number;

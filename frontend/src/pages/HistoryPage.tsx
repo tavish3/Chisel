@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -7,7 +7,7 @@ import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
 import { Input } from "../components/ui/input";
-import { Pagination } from "../components/ui/pagination";
+import { Pagination, usePaginationScroll } from "../components/ui/pagination";
 import { dedupeRoleOptions, sessionsApi } from "../lib/api";
 import { unlockSharedAudioGesture } from "../lib/audio/audioPlayer";
 import type {
@@ -96,7 +96,7 @@ export function HistoryPage({ user }: PageProps) {
     [roleCatalog?.items],
   );
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, isPlaceholderData, error } = useQuery({
     queryKey: [
       "sessions",
       "archive",
@@ -121,6 +121,7 @@ export function HistoryPage({ user }: PageProps) {
         page,
         limit: PAGE_SIZE,
       }),
+    placeholderData: keepPreviousData,
   });
 
   const deleteMutation = useMutation({
@@ -169,7 +170,20 @@ export function HistoryPage({ user }: PageProps) {
       dateTo,
   );
 
+  const hasSettledData = Boolean(data) && !isPlaceholderData && !error;
+  const total = data?.total ?? 0;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const items = data?.items ?? [];
+  const safePage = hasSettledData ? Math.min(page, totalPages) : page;
+
+  const { requestScrollForPage, cancelPendingScroll } = usePaginationScroll(
+    safePage,
+    hasSettledData && page <= totalPages,
+  );
+
   const resetFilters = () => {
+    cancelPendingScroll();
+    setConfirmDeleteId(null);
     setRoleFilter("");
     setRoundFilter("");
     setModalityFilter("");
@@ -180,15 +194,30 @@ export function HistoryPage({ user }: PageProps) {
     setPage(1);
   };
 
-  const total = data?.total ?? 0;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const items = data?.items ?? [];
+  const applyFilterChange = <T,>(setter: (value: T) => void) => (value: T) => {
+    cancelPendingScroll();
+    setConfirmDeleteId(null);
+    setter(value);
+    setPage(1);
+  };
+
+  const handlePageChange = (nextPage: number) => {
+    setConfirmDeleteId(null);
+    requestScrollForPage(nextPage);
+    setPage(nextPage);
+  };
 
   useEffect(() => {
-    if (page > totalPages) {
+    if (hasSettledData && page > totalPages) {
       setPage(totalPages);
     }
-  }, [page, totalPages]);
+  }, [hasSettledData, page, totalPages]);
+
+  useEffect(() => {
+    if (error) {
+      cancelPendingScroll();
+    }
+  }, [error, cancelPendingScroll]);
 
   return (
     <PageShell user={user}>
@@ -217,10 +246,7 @@ export function HistoryPage({ user }: PageProps) {
                 <select
                   aria-label="Filter by role"
                   value={roleFilter}
-                  onChange={(e) => {
-                    setRoleFilter(e.target.value);
-                    setPage(1);
-                  }}
+                  onChange={(e) => applyFilterChange(setRoleFilter)(e.target.value)}
                   className={selectClasses()}
                 >
                   <option value="">All Roles</option>
@@ -237,10 +263,7 @@ export function HistoryPage({ user }: PageProps) {
                 <select
                   aria-label="Filter by round type"
                   value={roundFilter}
-                  onChange={(e) => {
-                    setRoundFilter(e.target.value as RoundType | "");
-                    setPage(1);
-                  }}
+                  onChange={(e) => applyFilterChange(setRoundFilter)(e.target.value as RoundType | "")}
                   className={selectClasses()}
                 >
                   <option value="">All Rounds</option>
@@ -256,10 +279,7 @@ export function HistoryPage({ user }: PageProps) {
                 <select
                   aria-label="Filter by modality"
                   value={modalityFilter}
-                  onChange={(e) => {
-                    setModalityFilter(e.target.value as Modality | "");
-                    setPage(1);
-                  }}
+                  onChange={(e) => applyFilterChange(setModalityFilter)(e.target.value as Modality | "")}
                   className={selectClasses()}
                 >
                   <option value="">Voice &amp; Text</option>
@@ -273,10 +293,7 @@ export function HistoryPage({ user }: PageProps) {
                 <select
                   aria-label="Filter by eval mode"
                   value={evalModeFilter}
-                  onChange={(e) => {
-                    setEvalModeFilter(e.target.value as EvalMode | "");
-                    setPage(1);
-                  }}
+                  onChange={(e) => applyFilterChange(setEvalModeFilter)(e.target.value as EvalMode | "")}
                   className={selectClasses()}
                 >
                   <option value="">Exam &amp; Coach</option>
@@ -290,10 +307,7 @@ export function HistoryPage({ user }: PageProps) {
                 <select
                   aria-label="Filter by status"
                   value={statusFilter}
-                  onChange={(e) => {
-                    setStatusFilter(e.target.value as SessionStatus | "");
-                    setPage(1);
-                  }}
+                  onChange={(e) => applyFilterChange(setStatusFilter)(e.target.value as SessionStatus | "")}
                   className={selectClasses()}
                 >
                   <option value="">All Statuses</option>
@@ -313,10 +327,7 @@ export function HistoryPage({ user }: PageProps) {
                   type="date"
                   aria-label="Date from"
                   value={dateFrom}
-                  onChange={(e) => {
-                    setDateFrom(e.target.value);
-                    setPage(1);
-                  }}
+                  onChange={(e) => applyFilterChange(setDateFrom)(e.target.value)}
                   className="h-9 text-xs"
                 />
               </label>
@@ -327,10 +338,7 @@ export function HistoryPage({ user }: PageProps) {
                   type="date"
                   aria-label="Date to"
                   value={dateTo}
-                  onChange={(e) => {
-                    setDateTo(e.target.value);
-                    setPage(1);
-                  }}
+                  onChange={(e) => applyFilterChange(setDateTo)(e.target.value)}
                   className="h-9 text-xs"
                 />
               </label>
@@ -536,7 +544,7 @@ export function HistoryPage({ user }: PageProps) {
         </Card>
 
         {/* Pagination */}
-        <Pagination page={page} totalPages={totalPages} onPageChange={setPage} />
+        <Pagination page={safePage} totalPages={totalPages} onPageChange={handlePageChange} />
       </div>
     </PageShell>
   );
