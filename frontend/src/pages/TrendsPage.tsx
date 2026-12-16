@@ -362,7 +362,7 @@ export function TrendsPage({ user }: PageProps) {
               onChange={(e) => setRoundType(e.target.value as RoundType | "")}
               className="h-9 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs text-[var(--ink-primary)] focus-visible:outline-none focus-visible:border-[var(--ink-primary)]"
             >
-              <option value="">All Rounds (Overall &amp; Voice Only)</option>
+              <option value="">All Rounds</option>
               <option value="behavioral">Behavioral</option>
               <option value="technical">Technical</option>
               <option value="case_study">Case Study</option>
