@@ -35,8 +35,10 @@ export function SyncedWaveformPlayer({
   const wsRef = useRef<WaveSurfer | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
   const isReadyRef = useRef(false);
-  const pendingSeekSecRef = useRef<number | null>(null);
+  const pendingSeekRef = useRef<{ sec: number; nonce: number } | null>(null);
   const lastHandledSeekNonceRef = useRef<number | null>(null);
+  const onSeekHandledRef = useRef(onSeekHandled);
+  onSeekHandledRef.current = onSeekHandled;
 
   const [selectedTurnIndex, setSelectedTurnIndex] = useState<number | null>(() => {
     if (seekRequest && audioTurns.some((t) => t.turn_index === seekRequest.turnIndex)) {
@@ -92,11 +94,12 @@ export function SyncedWaveformPlayer({
       setIsReady(true);
       setDuration(dur);
       setLoadError(null);
-      if (pendingSeekSecRef.current !== null) {
-        const target = pendingSeekSecRef.current;
-        pendingSeekSecRef.current = null;
-        ws.setTime(Math.max(0, Math.min(dur || target, target)));
+      if (pendingSeekRef.current !== null) {
+        const pending = pendingSeekRef.current;
+        pendingSeekRef.current = null;
+        ws.setTime(Math.max(0, Math.min(dur || pending.sec, pending.sec)));
         void ws.play().catch(() => {});
+        onSeekHandledRef.current?.(pending.nonce);
       }
     });
     ws.on("play", () => {
@@ -123,7 +126,6 @@ export function SyncedWaveformPlayer({
       wsRef.current = null;
       loadedKeyRef.current = null;
       isReadyRef.current = false;
-      pendingSeekSecRef.current = null;
       if (typeof ws.pause === "function") {
         try {
           ws.pause();
@@ -179,18 +181,17 @@ export function SyncedWaveformPlayer({
     const targetSec = Math.max(0, seekRequest.startMs / 1000);
 
     if (selectedTurnIndexRef.current !== seekRequest.turnIndex) {
-      pendingSeekSecRef.current = targetSec;
+      pendingSeekRef.current = { sec: targetSec, nonce: seekRequest.nonce };
       setSelectedTurnIndex(seekRequest.turnIndex);
     } else if (ws && isReadyRef.current) {
       const dur = ws.getDuration();
       ws.setTime(dur > 0 ? Math.min(dur, targetSec) : targetSec);
       void ws.play().catch(() => {});
+      onSeekHandledRef.current?.(seekRequest.nonce);
     } else {
-      pendingSeekSecRef.current = targetSec;
+      pendingSeekRef.current = { sec: targetSec, nonce: seekRequest.nonce };
     }
-
-    onSeekHandled?.(seekRequest.nonce);
-  }, [seekRequest, audioTurns, onSeekHandled]);
+  }, [seekRequest, audioTurns]);
 
   if (audioTurns.length === 0) {
     return null;
@@ -231,7 +232,11 @@ export function SyncedWaveformPlayer({
                 key={turn.turn_index}
                 type="button"
                 onClick={() => {
-                  pendingSeekSecRef.current = null;
+                  const cancelledSeek = pendingSeekRef.current;
+                  pendingSeekRef.current = null;
+                  if (cancelledSeek) {
+                    onSeekHandledRef.current?.(cancelledSeek.nonce);
+                  }
                   setSelectedTurnIndex(turn.turn_index);
                 }}
                 className={cn(

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -249,6 +250,9 @@ describe("SyncedWaveformPlayer & Voice Delivery Report Tab", () => {
     wsMocks.listeners.clear();
     wsMocks.create.mockClear();
     wsMocks.instance.load.mockClear();
+    wsMocks.instance.load.mockImplementation(async () => {
+      wsMocks.emit("ready", 12.5);
+    });
     wsMocks.instance.setTime.mockClear();
     wsMocks.instance.play.mockClear();
     wsMocks.instance.pause.mockClear();
@@ -454,6 +458,42 @@ describe("SyncedWaveformPlayer & Voice Delivery Report Tab", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Transcript & Critique/i }));
     await waitFor(() => {
       expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-parent/1");
+    });
+  });
+
+  it("preserves Voice Delivery Listen seek across React StrictMode async mount", async () => {
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(makeVoiceReportSession());
+    wsMocks.instance.load.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          setTimeout(() => {
+            wsMocks.emit("ready", 12.5);
+            resolve();
+          }, 15);
+        }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/session/sess-voice-1/report"]}>
+            <Routes>
+              <Route path="/session/:id/report" element={<ReportPage user={TEST_USER} />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    fireEvent.click(await screen.findByRole("tab", { name: /Voice Delivery/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Listen$/i }));
+    await screen.findByTestId("synced-waveform-player");
+
+    await waitFor(() => {
+      expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-1/3");
+      expect(wsMocks.instance.setTime).toHaveBeenCalledWith(7);
+      expect(wsMocks.instance.play).toHaveBeenCalled();
     });
   });
 });
