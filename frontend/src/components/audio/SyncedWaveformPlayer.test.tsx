@@ -19,12 +19,18 @@ const wsMocks = vi.hoisted(() => {
     }),
     setTime: vi.fn(),
     play: vi.fn(async () => {}),
+    pause: vi.fn(),
     playPause: vi.fn(async () => {}),
     getDuration: vi.fn(() => 12.5),
     destroy: vi.fn(),
   };
   const create = vi.fn(() => instance);
-  return { create, instance, listeners };
+  const emit = (event: string, ...args: unknown[]) => {
+    for (const cb of listeners.get(event) ?? []) {
+      cb(...args);
+    }
+  };
+  return { create, instance, listeners, emit };
 });
 
 vi.mock("wavesurfer.js", () => ({
@@ -245,6 +251,8 @@ describe("SyncedWaveformPlayer & Voice Delivery Report Tab", () => {
     wsMocks.instance.load.mockClear();
     wsMocks.instance.setTime.mockClear();
     wsMocks.instance.play.mockClear();
+    wsMocks.instance.pause.mockClear();
+    wsMocks.instance.playPause.mockClear();
     wsMocks.instance.destroy.mockClear();
   });
 
@@ -300,6 +308,152 @@ describe("SyncedWaveformPlayer & Voice Delivery Report Tab", () => {
       expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-1/3");
       expect(wsMocks.instance.setTime).toHaveBeenCalledWith(4.5);
       expect(wsMocks.instance.play).toHaveBeenCalled();
+    });
+  });
+
+  it("allows switching turn pills after segment seek/pause and does not auto-play when switching report tabs", async () => {
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(makeVoiceReportSession());
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/session/sess-voice-1/report"]}>
+          <Routes>
+            <Route path="/session/:id/report" element={<ReportPage user={TEST_USER} />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("tab", { name: /Transcript & Critique/i }));
+    await screen.findByTestId("synced-waveform-player");
+
+    // Click highlighted segment on Turn 3 -> seeks & plays Turn 3
+    fireEvent.click(screen.getByRole("button", { name: /isolate poison messages safely/i }));
+    await waitFor(() => {
+      expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-1/3");
+      expect(wsMocks.instance.play).toHaveBeenCalledTimes(1);
+    });
+
+    // Simulate pausing and then switching turn pill to Q1 (T1) -> must switch and stay paused
+    wsMocks.emit("pause");
+    wsMocks.instance.load.mockClear();
+    wsMocks.instance.setTime.mockClear();
+    wsMocks.instance.play.mockClear();
+
+    const q1Pill = screen.getByRole("button", { name: "Q1 (T1)" });
+    const q2Pill = screen.getByRole("button", { name: "Q2 (T3)" });
+    fireEvent.click(q1Pill);
+
+    await waitFor(() => {
+      expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-1/1");
+    });
+    expect(q1Pill.className).toContain("bg-[var(--ink-primary)]");
+    expect(q2Pill.className).not.toContain("bg-[var(--ink-primary)]");
+    expect(wsMocks.instance.setTime).not.toHaveBeenCalled();
+    expect(wsMocks.instance.play).not.toHaveBeenCalled();
+
+    // Seek Turn 3 again, switch away to Overview/Voice Delivery, then return -> must NOT auto-play
+    fireEvent.click(screen.getByRole("button", { name: /isolate poison messages safely/i }));
+    await waitFor(() => {
+      expect(wsMocks.instance.play).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Overview/i }));
+    expect(wsMocks.instance.destroy).toHaveBeenCalled();
+
+    wsMocks.instance.load.mockClear();
+    wsMocks.instance.setTime.mockClear();
+    wsMocks.instance.play.mockClear();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Transcript & Critique/i }));
+    await screen.findByTestId("synced-waveform-player");
+
+    await waitFor(() => {
+      expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-1/1");
+    });
+    expect(wsMocks.instance.setTime).not.toHaveBeenCalled();
+    expect(wsMocks.instance.play).not.toHaveBeenCalled();
+
+    // Voice Delivery "Listen" jumps directly to Turn 3 without loading Turn 1 first,
+    // and leaving + returning to Transcript & Critique does not replay that Listen request
+    fireEvent.click(screen.getByRole("tab", { name: /Voice Delivery/i }));
+    wsMocks.instance.load.mockClear();
+    wsMocks.instance.setTime.mockClear();
+    wsMocks.instance.play.mockClear();
+
+    fireEvent.click(await screen.findByRole("button", { name: /^Listen$/i }));
+    await screen.findByTestId("synced-waveform-player");
+
+    await waitFor(() => {
+      expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-1/3");
+      expect(wsMocks.instance.setTime).toHaveBeenCalledWith(7);
+      expect(wsMocks.instance.play).toHaveBeenCalledTimes(1);
+    });
+    expect(wsMocks.instance.load).not.toHaveBeenCalledWith("/api/audio/sess-voice-1/1");
+
+    fireEvent.click(screen.getByRole("tab", { name: /Voice Delivery/i }));
+    wsMocks.instance.load.mockClear();
+    wsMocks.instance.setTime.mockClear();
+    wsMocks.instance.play.mockClear();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Transcript & Critique/i }));
+    await screen.findByTestId("synced-waveform-player");
+    await waitFor(() => {
+      expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-1/1");
+    });
+    expect(wsMocks.instance.setTime).not.toHaveBeenCalled();
+    expect(wsMocks.instance.play).not.toHaveBeenCalled();
+  });
+
+  it("reloads turn audio when navigating directly to a parent voice session report", async () => {
+    const childSession = makeVoiceReportSession();
+    const parentSession = {
+      ...makeVoiceReportSession(),
+      id: "sess-voice-parent",
+      title: "Parent Session — Voice Technical",
+    };
+    childSession.parent_session_id = "sess-voice-parent";
+    childSession.report = {
+      ...childSession.report!,
+      retake_comparison: {
+        parent_session_id: "sess-voice-parent",
+        retake_type: "polish",
+        score_delta: 10,
+        pillar_deltas: {},
+        improvements_verified: ["Better metrics"],
+        remaining_gaps: ["None"],
+        verdict: "Improved.",
+      },
+    };
+
+    vi.spyOn(sessionsApi, "get").mockImplementation(async (sid) =>
+      sid === "sess-voice-parent" ? parentSession : childSession,
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/session/sess-voice-1/report"]}>
+          <Routes>
+            <Route path="/session/:id/report" element={<ReportPage user={TEST_USER} />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("tab", { name: /Transcript & Critique/i }));
+    await waitFor(() => {
+      expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-1/1");
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Overview/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /View Parent Report/i }));
+
+    expect(await screen.findByText("Parent Session — Voice Technical")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: /Transcript & Critique/i }));
+    await waitFor(() => {
+      expect(wsMocks.instance.load).toHaveBeenCalledWith("/api/audio/sess-voice-parent/1");
     });
   });
 });

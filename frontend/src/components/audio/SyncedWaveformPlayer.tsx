@@ -15,6 +15,7 @@ interface SyncedWaveformPlayerProps {
   sessionId: string;
   audioTurns: SessionTurnItem[];
   seekRequest: AudioSeekRequest | null;
+  onSeekHandled?: (nonce: number) => void;
 }
 
 function formatTimeSec(sec: number): string {
@@ -28,17 +29,26 @@ export function SyncedWaveformPlayer({
   sessionId,
   audioTurns,
   seekRequest,
+  onSeekHandled,
 }: SyncedWaveformPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WaveSurfer | null>(null);
-  const loadedTurnRef = useRef<number | null>(null);
+  const loadedKeyRef = useRef<string | null>(null);
   const isReadyRef = useRef(false);
   const pendingSeekSecRef = useRef<number | null>(null);
+  const lastHandledSeekNonceRef = useRef<number | null>(null);
 
-  const [selectedTurnIndex, setSelectedTurnIndex] = useState<number | null>(
-    audioTurns[0]?.turn_index ?? null,
-  );
+  const [selectedTurnIndex, setSelectedTurnIndex] = useState<number | null>(() => {
+    if (seekRequest && audioTurns.some((t) => t.turn_index === seekRequest.turnIndex)) {
+      return seekRequest.turnIndex;
+    }
+    return audioTurns[0]?.turn_index ?? null;
+  });
+  const selectedTurnIndexRef = useRef<number | null>(selectedTurnIndex);
+  selectedTurnIndexRef.current = selectedTurnIndex;
+
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isReady, setIsReady] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -60,6 +70,7 @@ export function SyncedWaveformPlayer({
     const container = containerRef.current;
     if (!container) return;
 
+    let destroyed = false;
     const ws = WaveSurfer.create({
       container,
       backend: "MediaElement",
@@ -76,7 +87,9 @@ export function SyncedWaveformPlayer({
     wsRef.current = ws;
 
     ws.on("ready", (dur) => {
+      if (destroyed) return;
       isReadyRef.current = true;
+      setIsReady(true);
       setDuration(dur);
       setLoadError(null);
       if (pendingSeekSecRef.current !== null) {
@@ -86,19 +99,38 @@ export function SyncedWaveformPlayer({
         void ws.play().catch(() => {});
       }
     });
-    ws.on("play", () => setIsPlaying(true));
-    ws.on("pause", () => setIsPlaying(false));
-    ws.on("finish", () => setIsPlaying(false));
-    ws.on("timeupdate", (t) => setCurrentTime(t));
+    ws.on("play", () => {
+      if (!destroyed) setIsPlaying(true);
+    });
+    ws.on("pause", () => {
+      if (!destroyed) setIsPlaying(false);
+    });
+    ws.on("finish", () => {
+      if (!destroyed) setIsPlaying(false);
+    });
+    ws.on("timeupdate", (t) => {
+      if (!destroyed) setCurrentTime(t);
+    });
     ws.on("error", () => {
-      setLoadError("Could not load turn audio.");
-      setIsPlaying(false);
+      if (!destroyed) {
+        setLoadError("Could not load turn audio.");
+        setIsPlaying(false);
+      }
     });
 
     return () => {
+      destroyed = true;
       wsRef.current = null;
-      loadedTurnRef.current = null;
+      loadedKeyRef.current = null;
       isReadyRef.current = false;
+      pendingSeekSecRef.current = null;
+      if (typeof ws.pause === "function") {
+        try {
+          ws.pause();
+        } catch {
+          // Ignore pause errors during teardown
+        }
+      }
       ws.destroy();
     };
   }, []);
@@ -106,40 +138,59 @@ export function SyncedWaveformPlayer({
   useEffect(() => {
     const ws = wsRef.current;
     if (!ws || selectedTurnIndex === null) return;
-    if (loadedTurnRef.current === selectedTurnIndex) return;
+    const loadKey = `${sessionId}:${selectedTurnIndex}`;
+    if (loadedKeyRef.current === loadKey) return;
 
-    loadedTurnRef.current = selectedTurnIndex;
+    loadedKeyRef.current = loadKey;
     isReadyRef.current = false;
+    setIsReady(false);
     setCurrentTime(0);
     setDuration(0);
     setIsPlaying(false);
     setLoadError(null);
+    if (typeof ws.pause === "function") {
+      try {
+        ws.pause();
+      } catch {
+        // Ignore pause errors when switching turn source
+      }
+    }
 
+    let cancelled = false;
     const url = `/api/audio/${sessionId}/${selectedTurnIndex}`;
-    void ws.load(url).catch(() => {
+    void ws.load(url).catch((err: unknown) => {
+      if (cancelled) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setLoadError("Could not load turn audio.");
     });
+
+    return () => {
+      cancelled = true;
+    };
   }, [sessionId, selectedTurnIndex]);
 
   useEffect(() => {
     if (!seekRequest) return;
+    if (lastHandledSeekNonceRef.current === seekRequest.nonce) return;
+    if (!audioTurns.some((t) => t.turn_index === seekRequest.turnIndex)) return;
+
+    lastHandledSeekNonceRef.current = seekRequest.nonce;
     const ws = wsRef.current;
     const targetSec = Math.max(0, seekRequest.startMs / 1000);
 
-    if (selectedTurnIndex !== seekRequest.turnIndex) {
+    if (selectedTurnIndexRef.current !== seekRequest.turnIndex) {
       pendingSeekSecRef.current = targetSec;
       setSelectedTurnIndex(seekRequest.turnIndex);
-      return;
-    }
-
-    if (ws && isReadyRef.current) {
+    } else if (ws && isReadyRef.current) {
       const dur = ws.getDuration();
       ws.setTime(dur > 0 ? Math.min(dur, targetSec) : targetSec);
       void ws.play().catch(() => {});
     } else {
       pendingSeekSecRef.current = targetSec;
     }
-  }, [seekRequest, selectedTurnIndex]);
+
+    onSeekHandled?.(seekRequest.nonce);
+  }, [seekRequest, audioTurns, onSeekHandled]);
 
   if (audioTurns.length === 0) {
     return null;
@@ -157,7 +208,7 @@ export function SyncedWaveformPlayer({
             size="sm"
             variant="secondary"
             onClick={() => void wsRef.current?.playPause()}
-            disabled={selectedTurnIndex === null}
+            disabled={selectedTurnIndex === null || !isReady || Boolean(loadError)}
           >
             {isPlaying ? "Pause Audio" : "Play Audio"}
           </Button>

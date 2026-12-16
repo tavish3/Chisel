@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import {
@@ -284,6 +284,39 @@ export function ReportPage({ user }: PageProps) {
   const [savingTurnId, setSavingTurnId] = useState<string | null>(null);
   const [savedStoryTurnIds, setSavedStoryTurnIds] = useState<Record<string, string>>({});
   const [storySaveError, setStorySaveError] = useState<string | null>(null);
+  const seekNonceRef = useRef(0);
+
+  const requestAudioSeek = useCallback((turnIndex: number, startMs: number) => {
+    seekNonceRef.current += 1;
+    setSeekRequest({
+      turnIndex,
+      startMs,
+      nonce: seekNonceRef.current,
+    });
+  }, []);
+
+  const handleSeekHandled = useCallback((nonce: number) => {
+    setSeekRequest((prev) => (prev?.nonce === nonce ? null : prev));
+  }, []);
+
+  const handleTabChange = useCallback((nextTab: ReportTab) => {
+    if (nextTab !== "transcript") {
+      setSeekRequest(null);
+    }
+    setActiveTab(nextTab);
+  }, []);
+
+  useEffect(() => {
+    setActiveTab("overview");
+    setLiveProgress(null);
+    setCompletedSteps([]);
+    setStreamError(null);
+    setActiveSegmentNote(null);
+    setSeekRequest(null);
+    setRetakeError(null);
+    setSavingTurnId(null);
+    setStorySaveError(null);
+  }, [id]);
 
   const {
     data: session,
@@ -759,7 +792,7 @@ export function ReportPage({ user }: PageProps) {
               type="button"
               role="tab"
               aria-selected={activeTab === "overview"}
-              onClick={() => setActiveTab("overview")}
+              onClick={() => handleTabChange("overview")}
               className={cn(
                 "rounded px-4 py-1.5 text-xs font-medium transition-colors cursor-pointer",
                 activeTab === "overview"
@@ -773,7 +806,7 @@ export function ReportPage({ user }: PageProps) {
               type="button"
               role="tab"
               aria-selected={activeTab === "transcript"}
-              onClick={() => setActiveTab("transcript")}
+              onClick={() => handleTabChange("transcript")}
               className={cn(
                 "rounded px-4 py-1.5 text-xs font-medium transition-colors cursor-pointer",
                 activeTab === "transcript"
@@ -788,7 +821,7 @@ export function ReportPage({ user }: PageProps) {
                 type="button"
                 role="tab"
                 aria-selected={activeTab === "delivery"}
-                onClick={() => setActiveTab("delivery")}
+                onClick={() => handleTabChange("delivery")}
                 className={cn(
                   "rounded px-4 py-1.5 text-xs font-medium transition-colors cursor-pointer",
                   activeTab === "delivery"
@@ -1167,11 +1200,12 @@ export function ReportPage({ user }: PageProps) {
         ) : activeTab === "transcript" ? (
           <div className="space-y-6">
             {session.modality === "voice" && audioTurns.length > 0 ? (
-              <div className="sticky top-3 z-20">
+              <div className="sticky top-20 z-20">
                 <SyncedWaveformPlayer
                   sessionId={session.id}
                   audioTurns={audioTurns}
                   seekRequest={seekRequest}
+                  onSeekHandled={handleSeekHandled}
                 />
               </div>
             ) : null}
@@ -1262,13 +1296,7 @@ export function ReportPage({ user }: PageProps) {
                           {!isInterviewer && audioTurnIndexSet.has(turn.turn_index) ? (
                             <button
                               type="button"
-                              onClick={() =>
-                                setSeekRequest({
-                                  turnIndex: turn.turn_index,
-                                  startMs: 0,
-                                  nonce: Date.now(),
-                                })
-                              }
+                              onClick={() => requestAudioSeek(turn.turn_index, 0)}
                               className="font-mono-tabular text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
                             >
                               Play Turn Audio
@@ -1311,11 +1339,7 @@ export function ReportPage({ user }: PageProps) {
                                     run.segment?.start_ms !== undefined &&
                                     audioTurnIndexSet.has(turn.turn_index)
                                   ) {
-                                    setSeekRequest({
-                                      turnIndex: turn.turn_index,
-                                      startMs: run.segment.start_ms,
-                                      nonce: Date.now(),
-                                    });
+                                    requestAudioSeek(turn.turn_index, run.segment.start_ms);
                                   }
                                 }}
                                 className={cn(
@@ -1496,12 +1520,8 @@ export function ReportPage({ user }: PageProps) {
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      setActiveTab("transcript");
-                                      setSeekRequest({
-                                        turnIndex: turnIdx,
-                                        startMs,
-                                        nonce: Date.now(),
-                                      });
+                                      handleTabChange("transcript");
+                                      requestAudioSeek(turnIdx, startMs);
                                     }}
                                     className="font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
                                   >
