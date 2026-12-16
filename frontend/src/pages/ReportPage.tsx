@@ -2,6 +2,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
+import {
+  type AudioSeekRequest,
+  SyncedWaveformPlayer,
+} from "../components/audio/SyncedWaveformPlayer";
 import { PageShell } from "../components/layout/PageShell";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -28,7 +32,15 @@ interface PageProps {
   user: User;
 }
 
-type ReportTab = "overview" | "transcript";
+type ReportTab = "overview" | "transcript" | "delivery";
+
+function formatMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || ms < 0) return "";
+  const totalSec = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
 
 const ROUND_LABELS: Record<string, string> = {
   behavioral: "Behavioral",
@@ -256,6 +268,7 @@ export function ReportPage({ user }: PageProps) {
   const [completedSteps, setCompletedSteps] = useState<string[]>([]);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [activeSegmentNote, setActiveSegmentNote] = useState<AnnotatedSegment | null>(null);
+  const [seekRequest, setSeekRequest] = useState<AudioSeekRequest | null>(null);
 
   const {
     data: session,
@@ -362,6 +375,19 @@ export function ReportPage({ user }: PageProps) {
     }
     return map;
   }, [session?.turns]);
+
+  const audioTurns = useMemo(
+    () =>
+      (session?.turns ?? []).filter(
+        (turn) => turn.speaker === "candidate" && Boolean(turn.audio_path),
+      ),
+    [session?.turns],
+  );
+
+  const audioTurnIndexSet = useMemo(
+    () => new Set(audioTurns.map((t) => t.turn_index)),
+    [audioTurns],
+  );
 
   if (isLoading) {
     return (
@@ -605,6 +631,22 @@ export function ReportPage({ user }: PageProps) {
             >
               Transcript &amp; Critique
             </button>
+            {session.modality === "voice" ? (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "delivery"}
+                onClick={() => setActiveTab("delivery")}
+                className={cn(
+                  "rounded px-4 py-1.5 text-xs font-medium transition-colors cursor-pointer",
+                  activeTab === "delivery"
+                    ? "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-primary)]"
+                    : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                Voice Delivery
+              </button>
+            ) : null}
           </div>
 
           <Link to="/setup">
@@ -769,8 +811,18 @@ export function ReportPage({ user }: PageProps) {
               </div>
             </div>
           </div>
-        ) : (
+        ) : activeTab === "transcript" ? (
           <div className="space-y-6">
+            {session.modality === "voice" && audioTurns.length > 0 ? (
+              <div className="sticky top-3 z-20">
+                <SyncedWaveformPlayer
+                  sessionId={session.id}
+                  audioTurns={audioTurns}
+                  seekRequest={seekRequest}
+                />
+              </div>
+            ) : null}
+
             {/* Annotated Transcript */}
             <Card>
               <CardHeader>
@@ -849,6 +901,21 @@ export function ReportPage({ user }: PageProps) {
                           {turn.clarification_quality === "smart" ? (
                             <Badge variant="success">Smart Clarification</Badge>
                           ) : null}
+                          {!isInterviewer && audioTurnIndexSet.has(turn.turn_index) ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSeekRequest({
+                                  turnIndex: turn.turn_index,
+                                  startMs: 0,
+                                  nonce: Date.now(),
+                                })
+                              }
+                              className="ml-auto font-mono-tabular text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                            >
+                              Play Turn Audio
+                            </button>
+                          ) : null}
                         </div>
 
                         <p className="whitespace-pre-wrap text-sm leading-relaxed text-[var(--ink-primary)]">
@@ -858,13 +925,33 @@ export function ReportPage({ user }: PageProps) {
                                 key={`${turn.turn_index}-${idx}`}
                                 type="button"
                                 title={run.segment.tooltip_note ?? run.segment.label}
-                                onClick={() => setActiveSegmentNote(run.segment)}
+                                onClick={() => {
+                                  setActiveSegmentNote(run.segment);
+                                  if (
+                                    run.segment?.start_ms !== null &&
+                                    run.segment?.start_ms !== undefined &&
+                                    audioTurnIndexSet.has(turn.turn_index)
+                                  ) {
+                                    setSeekRequest({
+                                      turnIndex: turn.turn_index,
+                                      startMs: run.segment.start_ms,
+                                      nonce: Date.now(),
+                                    });
+                                  }
+                                }}
                                 className={cn(
                                   "rounded-sm px-0.5 text-left transition-opacity hover:opacity-85 cursor-pointer",
                                   SEGMENT_STYLES[run.segment.label],
                                 )}
                               >
                                 {run.text}
+                                {run.segment.start_ms !== null &&
+                                run.segment.start_ms !== undefined &&
+                                audioTurnIndexSet.has(turn.turn_index) ? (
+                                  <span className="ml-1 font-mono-tabular text-[10px] opacity-75">
+                                    [{formatMs(run.segment.start_ms)}]
+                                  </span>
+                                ) : null}
                               </button>
                             ) : (
                               <span key={`${turn.turn_index}-${idx}`}>{run.text}</span>
@@ -897,6 +984,205 @@ export function ReportPage({ user }: PageProps) {
                 />
               ))}
             </div>
+          </div>
+        ) : (
+          <div className="space-y-6" data-testid="voice-delivery-tab">
+            {report.voice_delivery_metrics ? (
+              <>
+                <Card>
+                  <CardHeader>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <CardTitle>Voice Delivery &amp; Pacing</CardTitle>
+                        <CardDescription>
+                          Deterministic Pass 2 verbatim word-timestamp metrics across core responses.
+                        </CardDescription>
+                      </div>
+                      <Badge
+                        variant={
+                          report.voice_delivery_metrics.pace_assessment === "optimal"
+                            ? "success"
+                            : "warning"
+                        }
+                      >
+                        {report.voice_delivery_metrics.pace_assessment.toUpperCase()} PACE
+                      </Badge>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="space-y-5">
+                    <div className="grid gap-4 sm:grid-cols-4">
+                      <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+                        <div className="text-[11px] uppercase tracking-wider text-[var(--ink-secondary)]">
+                          Average Pace
+                        </div>
+                        <div className="mt-1 font-mono-tabular text-2xl font-semibold text-[var(--ink-primary)]">
+                          {report.voice_delivery_metrics.average_wpm} WPM
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+                        <div className="text-[11px] uppercase tracking-wider text-[var(--ink-secondary)]">
+                          Fillers / Min
+                        </div>
+                        <div className="mt-1 font-mono-tabular text-2xl font-semibold text-[var(--ink-primary)]">
+                          {report.voice_delivery_metrics.fillers_per_minute.toFixed(1)}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+                        <div className="text-[11px] uppercase tracking-wider text-[var(--ink-secondary)]">
+                          Total Fillers
+                        </div>
+                        <div className="mt-1 font-mono-tabular text-2xl font-semibold text-[var(--ink-primary)]">
+                          {report.voice_delivery_metrics.total_filler_count}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+                        <div className="text-[11px] uppercase tracking-wider text-[var(--ink-secondary)]">
+                          Long Silences (&gt;2.5s)
+                        </div>
+                        <div className="mt-1 font-mono-tabular text-2xl font-semibold text-[var(--ink-primary)]">
+                          {report.voice_delivery_metrics.long_silences.length}
+                        </div>
+                      </div>
+                    </div>
+
+                    <p className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-4 py-3 text-sm text-[var(--ink-primary)]">
+                      {report.voice_delivery_metrics.summary}
+                    </p>
+                  </CardContent>
+                </Card>
+
+                <div className="grid gap-6 lg:grid-cols-2">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Filler Breakdown</CardTitle>
+                      <CardDescription>
+                        Exact counts of vocal fillers and discourse markers.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      {Object.keys(report.voice_delivery_metrics.filler_breakdown).length === 0 ? (
+                        <p className="text-xs text-[var(--signal-green)]">
+                          Zero filler words detected across core answers.
+                        </p>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          {Object.entries(report.voice_delivery_metrics.filler_breakdown).map(
+                            ([word, count]) => (
+                              <div
+                                key={word}
+                                className="flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs"
+                              >
+                                <span className="font-medium text-[var(--ink-primary)]">
+                                  &ldquo;{word}&rdquo;
+                                </span>
+                                <span className="font-mono-tabular font-semibold text-[var(--accent-primary)]">
+                                  ×{count}
+                                </span>
+                              </div>
+                            ),
+                          )}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Pauses &amp; Rambling Flags</CardTitle>
+                      <CardDescription>
+                        Silences exceeding 2.5s and answers exceeding pacing targets.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-3">
+                      {report.voice_delivery_metrics.long_silences.length === 0 &&
+                      report.voice_delivery_metrics.rambling_turn_indices.length === 0 ? (
+                        <p className="text-xs text-[var(--signal-green)]">
+                          No extended silences or rambling turns flagged.
+                        </p>
+                      ) : (
+                        <>
+                          {report.voice_delivery_metrics.long_silences.map((silence, idx) => {
+                            const turnIdx = Number(silence.turn_index ?? 0);
+                            const startMs = Number(silence.start_ms ?? 0);
+                            const durSec = (Number(silence.duration_ms ?? 0) / 1000).toFixed(1);
+                            return (
+                              <div
+                                key={`${turnIdx}-${startMs}-${idx}`}
+                                className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs"
+                              >
+                                <span className="text-[var(--ink-primary)]">
+                                  Turn {turnIdx} · {formatMs(startMs)} ({durSec}s silence)
+                                </span>
+                                {audioTurnIndexSet.has(turnIdx) ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveTab("transcript");
+                                      setSeekRequest({
+                                        turnIndex: turnIdx,
+                                        startMs,
+                                        nonce: Date.now(),
+                                      });
+                                    }}
+                                    className="font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                                  >
+                                    Listen
+                                  </button>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+
+                          {report.voice_delivery_metrics.rambling_turn_indices.length > 0 ? (
+                            <div className="rounded-md border border-[#EED9B3] bg-[var(--signal-amber-bg)] px-3 py-2 text-xs text-[var(--signal-amber)]">
+                              <span className="font-semibold">Rambling / Timed-Out Turns: </span>
+                              {report.voice_delivery_metrics.rambling_turn_indices
+                                .map((idx) => `Turn ${idx}`)
+                                .join(", ")}
+                            </div>
+                          ) : null}
+                        </>
+                      )}
+                    </CardContent>
+                  </Card>
+                </div>
+              </>
+            ) : (
+              <Card>
+                <CardContent className="p-6 text-sm text-[var(--ink-secondary)]">
+                  No core voice delivery metrics were captured for this session.
+                </CardContent>
+              </Card>
+            )}
+
+            {/* Per-Question Timeout Diagnosis (where present) */}
+            {report.question_evaluations.some((q) => q.timed_out && q.timeout_diagnosis) ? (
+              <Card>
+                <CardHeader>
+                  <CardTitle>Timeout Diagnostics</CardTitle>
+                  <CardDescription>
+                    Pacing adjustments for questions where your answer exceeded the time limit.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  {report.question_evaluations
+                    .filter((q) => q.timed_out && q.timeout_diagnosis)
+                    .map((q) => (
+                      <div
+                        key={q.question_index}
+                        className="rounded-md border border-[#EED9B3] bg-[var(--signal-amber-bg)]/70 p-4 text-xs"
+                      >
+                        <div className="font-semibold text-[var(--ink-primary)]">
+                          Q{q.question_index + 1}: {q.question_text}
+                        </div>
+                        <p className="mt-1 leading-relaxed text-[var(--signal-amber)]">
+                          {q.timeout_diagnosis}
+                        </p>
+                      </div>
+                    ))}
+                </CardContent>
+              </Card>
+            ) : null}
           </div>
         )}
       </div>

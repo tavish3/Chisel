@@ -385,6 +385,16 @@ export interface SseSessionEndedEvent {
   has_report: boolean;
 }
 
+export interface SseTtsAudioEvent {
+  audio_base64: string;
+  mime_type: string;
+}
+
+export interface SseTtsFallbackEvent {
+  reason: string;
+  enable_captions: boolean;
+}
+
 export interface SseDoneEvent {
   current_phase: InterviewPhase;
   current_question_index: number;

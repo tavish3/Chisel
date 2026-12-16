@@ -14,6 +14,8 @@ import type {
   SseInterviewerTextEvent,
   SseSessionEndedEvent,
   SseTranscriptEvent,
+  SseTtsAudioEvent,
+  SseTtsFallbackEvent,
   User,
 } from "./types";
 
@@ -81,6 +83,8 @@ export interface LiveSseHandlers {
   onTranscript?: (event: SseTranscriptEvent) => void;
   onCoachFeedback?: (event: SseCoachFeedbackEvent) => void;
   onInterviewerText?: (event: SseInterviewerTextEvent) => void;
+  onTtsAudio?: (event: SseTtsAudioEvent) => void;
+  onTtsFallback?: (event: SseTtsFallbackEvent) => void;
   onSessionEnded?: (event: SseSessionEndedEvent) => void;
   onDone?: (event: SseDoneEvent) => void;
 }
@@ -117,6 +121,12 @@ function dispatchSseFrame(rawFrame: string, handlers: LiveSseHandlers): void {
       break;
     case "interviewer_text":
       handlers.onInterviewerText?.(parsed as SseInterviewerTextEvent);
+      break;
+    case "tts_audio":
+      handlers.onTtsAudio?.(parsed as SseTtsAudioEvent);
+      break;
+    case "tts_fallback":
+      handlers.onTtsFallback?.(parsed as SseTtsFallbackEvent);
       break;
     case "session_ended":
       handlers.onSessionEnded?.(parsed as SseSessionEndedEvent);
@@ -171,7 +181,7 @@ export async function streamPostSse(
     if (done) {
       break;
     }
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
     let boundary = buffer.indexOf("\n\n");
     while (boundary !== -1) {
       const frame = buffer.slice(0, boundary);

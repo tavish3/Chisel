@@ -10,6 +10,7 @@ import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { cn } from "../components/ui/utils";
 import { ApiError, presetsApi, resumesApi, sessionsApi } from "../lib/api";
+import { unlockSharedAudioGesture } from "../lib/audio/audioPlayer";
 import type {
   CandidateLevel,
   CompanyStyleType,
@@ -197,6 +198,10 @@ export function SetupPage({ user }: PageProps) {
         "Provide at least one context source: select a preset, upload a resume, or enter a topic/JD.",
       );
       return;
+    }
+
+    if (modality === "voice") {
+      unlockSharedAudioGesture();
     }
 
     createSessionMutation.mutate({
@@ -465,7 +470,7 @@ export function SetupPage({ user }: PageProps) {
                       <span className="text-xs font-semibold text-[var(--ink-primary)]">
                         Voice Timing Controls
                       </span>
-                      <Badge variant="warning">Audio pipeline arrives in Phase 4</Badge>
+                      <Badge variant="accent">Silero VAD + Voice TTS</Badge>
                     </div>
                     <div className="space-y-1.5">
                       <Label>Answer Time Limit</Label>

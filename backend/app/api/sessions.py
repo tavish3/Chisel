@@ -30,6 +30,7 @@ from sse_starlette.sse import EventSourceResponse
 from app.core import sse as sse_module
 from app.core.security import get_current_user
 from app.core.sse import evaluation_bus
+from app.core.storage import storage_provider
 from app.db.models import InterviewSession, Resume, SessionTurn, User
 from app.db.session import async_session_maker, get_db
 from app.graphs.post_interview.graph import run_post_interview_evaluation
@@ -54,6 +55,8 @@ from app.services.presets import (
     TARGET_LEVEL_RANK,
     is_stretch_role,
 )
+from app.services.stt_service import transcribe_live
+from app.services.tts_service import synthesize_speech
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +225,37 @@ def _serialize_report(report: Any) -> dict[str, Any] | None:
         "retake_comparison": report.retake_comparison,
         "created_at": report.created_at.isoformat(),
     }
+
+
+async def _synthesize_voice_sse(
+    text: str,
+    persona: str,
+    action_type: str | None = None,
+) -> ServerSentEvent:
+    try:
+        tts_res = await synthesize_speech(text, persona, action_type=action_type)
+    except Exception as exc:
+        logger.warning("TTS synthesis failed unexpectedly; falling back to captions: %s", exc)
+        return ServerSentEvent(
+            event="tts_fallback",
+            data=json.dumps({"reason": "tts_unavailable", "enable_captions": True}),
+        )
+
+    if tts_res is None:
+        return ServerSentEvent(
+            event="tts_fallback",
+            data=json.dumps({"reason": "rate_limited", "enable_captions": True}),
+        )
+
+    return ServerSentEvent(
+        event="tts_audio",
+        data=json.dumps(
+            {
+                "audio_base64": tts_res.audio_base64,
+                "mime_type": tts_res.mime_type,
+            }
+        ),
+    )
 
 
 @router.post("", response_model=SessionCreatedResponse, status_code=status.HTTP_201_CREATED)
@@ -454,6 +488,12 @@ async def start_session(
                             }
                         ),
                     )
+                    if sess.modality == "voice":
+                        yield await _synthesize_voice_sse(
+                            turn0.transcript,
+                            sess.persona,
+                            turn0.action_type,
+                        )
                     yield ServerSentEvent(
                         event="done",
                         data=json.dumps(
@@ -540,6 +580,12 @@ async def start_session(
                         }
                     ),
                 )
+                if sess.modality == "voice":
+                    yield await _synthesize_voice_sse(
+                        first_msg["content"],
+                        sess.persona,
+                        first_msg.get("action_type"),
+                    )
                 yield ServerSentEvent(
                     event="done",
                     data=json.dumps(
@@ -601,6 +647,9 @@ async def submit_turn(
         cleaned_scratchpad = (
             scratchpad_snapshot if scratchpad_snapshot and scratchpad_snapshot.strip() else None
         )
+        audio_bytes = await audio.read() if audio is not None else None
+        audio_filename = audio.filename if audio is not None else None
+
         if (
             session.modality == "text"
             and action_type == "answer"
@@ -612,13 +661,25 @@ async def submit_turn(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Answer text cannot be empty.",
             )
+        if (
+            session.modality == "voice"
+            and action_type == "answer"
+            and not timed_out
+            and not (audio_bytes and len(audio_bytes) > 0)
+            and not cleaned_text
+            and not cleaned_scratchpad
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Audio or text is required for an answer turn.",
+            )
     except Exception:
         lock.release()
         raise
 
     graph = request.app.state.live_interview_graph
     thread_config = {"configurable": {"thread_id": f"session:{session_id}"}}
-    resume_payload = TurnResumePayload(
+    base_resume_payload = TurnResumePayload(
         text=cleaned_text,
         action_type=action_type,
         audio_path=None,
@@ -640,18 +701,91 @@ async def submit_turn(
                 ckpt_msgs = ckpt_values.get("messages") or []
 
                 # Lossless partial-turn crash recovery: reconcile checkpoint without re-running LLM
-                if len(ckpt_msgs) > db_turn_count or ckpt_values.get("phase") == "finished":
+                is_recovery = (
+                    len(ckpt_msgs) > db_turn_count
+                    or ckpt_values.get("phase") == "finished"
+                )
+                if is_recovery:
                     result_state = ckpt_values
                     new_msgs = ckpt_msgs[db_turn_count:]
                 else:
+                    effective_payload = dict(base_resume_payload)
+                    if (
+                        sess.modality == "voice"
+                        and action_type == "answer"
+                        and audio_bytes
+                        and len(audio_bytes) > 0
+                    ):
+                        audio_rel_path: str | None = None
+                        duration_sec: float | None = None
+                        try:
+                            audio_rel_path, duration_sec = await storage_provider.save_turn_audio(
+                                sess.id,
+                                db_turn_count,
+                                audio_bytes,
+                                filename=audio_filename,
+                            )
+                        except Exception as exc:
+                            if not timed_out:
+                                raise
+                            logger.warning(
+                                "Ignoring unreadable timed-out audio for session %s turn %d: %s",
+                                sess.id,
+                                db_turn_count,
+                                exc,
+                            )
+
+                        effective_text = cleaned_text
+                        if audio_rel_path is not None:
+                            abs_audio = storage_provider.resolve_path(audio_rel_path)
+                            custom_vocab = (sess.context_brief or {}).get("custom_vocab") or []
+                            pass1_text = await transcribe_live(abs_audio, custom_vocab=custom_vocab)
+                            effective_text = pass1_text or cleaned_text
+
+                        effective_payload["text"] = effective_text
+                        effective_payload["audio_path"] = audio_rel_path
+                        effective_payload["duration_sec"] = duration_sec
+                        yield ServerSentEvent(
+                            event="transcript",
+                            data=json.dumps(
+                                {
+                                    "turn_index": db_turn_count,
+                                    "text": effective_text,
+                                }
+                            ),
+                        )
+                    elif sess.modality == "voice" and action_type == "answer":
+                        yield ServerSentEvent(
+                            event="transcript",
+                            data=json.dumps(
+                                {
+                                    "turn_index": db_turn_count,
+                                    "text": cleaned_text,
+                                }
+                            ),
+                        )
+
                     result_state = await graph.ainvoke(
-                        Command(resume=resume_payload),
+                        Command(resume=effective_payload),
                         config=thread_config,
                     )
                     all_msgs = result_state.get("messages") or []
                     new_msgs = all_msgs[db_turn_count:]
 
                 persisted = _persist_new_messages(stream_db, sess.id, db_turn_count, new_msgs)
+
+                if is_recovery and sess.modality == "voice":
+                    for turn_idx, msg in persisted:
+                        if msg.get("role") == "candidate":
+                            yield ServerSentEvent(
+                                event="transcript",
+                                data=json.dumps(
+                                    {
+                                        "turn_index": turn_idx,
+                                        "text": msg["content"],
+                                    }
+                                ),
+                            )
 
                 sess.attempted_core_questions = int(
                     result_state.get("attempted_core_questions") or 0
@@ -688,11 +822,13 @@ async def submit_turn(
                         data=json.dumps({"feedback": coach_fb}),
                     )
 
-                # Emit interviewer_text only when a new interviewer message was appended
+                # Emit interviewer_text + unary TTS only when a new interviewer message was appended
                 # (strictly never on end_early)
+                last_interviewer_msg: dict[str, Any] | None = None
                 if not (action_type == "end_early" or result_state.get("ended_early")):
                     for turn_idx, msg in persisted:
                         if msg.get("role") == "interviewer":
+                            last_interviewer_msg = msg
                             yield ServerSentEvent(
                                 event="interviewer_text",
                                 data=json.dumps(
@@ -705,6 +841,13 @@ async def submit_turn(
                                     }
                                 ),
                             )
+
+                    if sess.modality == "voice" and last_interviewer_msg is not None:
+                        yield await _synthesize_voice_sse(
+                            last_interviewer_msg["content"],
+                            sess.persona,
+                            last_interviewer_msg.get("action_type"),
+                        )
 
                 if session_ended_payload is not None:
                     yield ServerSentEvent(

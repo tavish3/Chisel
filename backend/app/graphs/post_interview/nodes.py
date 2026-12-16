@@ -9,7 +9,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from sqlalchemy import select
 
 from app.core.sse import evaluation_bus
-from app.db.models import InterviewSession, SessionReport, StudyChecklistItem
+from app.core.storage import storage_provider
+from app.db.models import InterviewSession, SessionReport, SessionTurn, StudyChecklistItem
 from app.db.session import async_session_maker
 from app.graphs.post_interview.state import PostInterviewState
 from app.schemas.report import (
@@ -22,12 +23,17 @@ from app.schemas.report import (
     SynthesisResult,
     TranscriptAnnotationsResult,
 )
+from app.services.delivery_metrics import (
+    align_segment_timestamps,
+    compute_voice_delivery_metrics,
+)
 from app.services.gemini_client import (
     MODEL_FLASH_LITE,
     MODEL_HYDROGEN,
     ainvoke_with_retry_and_fallback,
 )
 from app.services.presets import PERSONA_BY_ID, ROUND_CONFIGS
+from app.services.stt_service import transcribe_verbatim_with_timestamps
 
 logger = logging.getLogger(__name__)
 
@@ -299,16 +305,85 @@ def _format_all_candidate_turns(turns: list[dict[str, Any]]) -> str:
 
 
 async def audio_delivery_analysis(state: PostInterviewState) -> dict[str, Any]:
-    """Pass-through in Text Mode; Phase 4 adds Pass 2 STT + deterministic delivery metrics."""
+    """Run Pass 2 STT on core candidate voice turns, persist timestamps, and compute metrics."""
+    if state.get("modality") == "text":
+        evaluation_bus.publish_progress(
+            state["session_id"],
+            "audio_delivery",
+            "Preparing transcript and delivery context...",
+            target_percent=12,
+        )
+        return {"voice_delivery_metrics": None}
+
     evaluation_bus.publish_progress(
         state["session_id"],
         "audio_delivery",
-        "Preparing transcript and delivery context...",
-        target_percent=12,
+        "Analyzing core voice pacing, fillers, and word timestamps...",
+        target_percent=15,
     )
-    if state.get("modality") == "text":
-        return {"voice_delivery_metrics": None}
-    return {"voice_delivery_metrics": None}
+
+    session_uuid = uuid.UUID(state["session_id"])
+    turns = [dict(t) for t in (state.get("turns") or [])]
+    verbatim_texts_by_turn: dict[int, str] = {}
+    timestamps_to_persist: dict[int, list[dict[str, Any]]] = {}
+
+    for turn in turns:
+        if turn.get("phase") != "core" or turn.get("speaker") != "candidate":
+            continue
+        turn_idx = int(turn["turn_index"])
+        audio_path = turn.get("audio_path")
+        if not audio_path:
+            continue
+
+        if turn.get("word_timestamps"):
+            continue
+
+        try:
+            abs_path = storage_provider.resolve_path(str(audio_path))
+        except ValueError:
+            continue
+        if not abs_path.is_file():
+            continue
+
+        pass2 = await transcribe_verbatim_with_timestamps(abs_path)
+        turn["word_timestamps"] = pass2.word_timestamps
+        verbatim_texts_by_turn[turn_idx] = pass2.verbatim_text
+        timestamps_to_persist[turn_idx] = pass2.word_timestamps
+
+    time_limit_sec: int | None = None
+    async with async_session_maker() as db:
+        db_sess = (
+            await db.execute(select(InterviewSession).where(InterviewSession.id == session_uuid))
+        ).scalar_one_or_none()
+        if db_sess is not None:
+            time_limit_sec = db_sess.time_limit_sec
+
+        if timestamps_to_persist:
+            turn_rows = (
+                await db.execute(
+                    select(SessionTurn).where(
+                        SessionTurn.session_id == session_uuid,
+                        SessionTurn.turn_index.in_(list(timestamps_to_persist.keys())),
+                    )
+                )
+            ).scalars().all()
+            for row in turn_rows:
+                row.word_timestamps = timestamps_to_persist[row.turn_index]
+            await db.commit()
+
+    core_candidate_turns = [
+        t for t in turns if t.get("phase") == "core" and t.get("speaker") == "candidate"
+    ]
+    metrics = compute_voice_delivery_metrics(
+        core_candidate_turns,
+        round_type=state["round_type"],
+        time_limit_sec=time_limit_sec,
+        verbatim_texts_by_turn=verbatim_texts_by_turn,
+    )
+    return {
+        "turns": turns,
+        "voice_delivery_metrics": metrics.model_dump(),
+    }
 
 
 async def rubric_evidence_grader(state: PostInterviewState) -> dict[str, Any]:
@@ -571,6 +646,7 @@ async def transcript_annotator(state: PostInterviewState) -> dict[str, Any]:
         use_semaphore=True,
     )
 
+    is_voice = state.get("modality") == "voice"
     verified_segments: list[dict[str, Any]] = []
     for item in result.segments:
         turn = candidate_turns_by_idx.get(item.turn_index)
@@ -580,12 +656,21 @@ async def transcript_annotator(state: PostInterviewState) -> dict[str, Any]:
         snapped = snap_evidence_quote(item.text, [transcript])
         if not snapped:
             continue
+        start_ms: int | None = None
+        end_ms: int | None = None
+        if is_voice:
+            start_ms, end_ms = align_segment_timestamps(
+                snapped,
+                turn.get("word_timestamps"),
+                transcript,
+                turn.get("duration_sec"),
+            )
         verified_segments.append(
             AnnotatedSegment(
                 turn_index=item.turn_index,
                 text=snapped,
-                start_ms=None,
-                end_ms=None,
+                start_ms=start_ms,
+                end_ms=end_ms,
                 label=item.label,
                 tooltip_note=item.tooltip_note.strip() if item.tooltip_note else None,
             ).model_dump()
