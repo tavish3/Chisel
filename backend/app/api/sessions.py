@@ -27,9 +27,13 @@ from sqlalchemy.orm import selectinload
 from sse_starlette.event import ServerSentEvent
 from sse_starlette.sse import EventSourceResponse
 
+from app.core import sse as sse_module
 from app.core.security import get_current_user
+from app.core.sse import evaluation_bus
 from app.db.models import InterviewSession, Resume, SessionTurn, User
 from app.db.session import async_session_maker, get_db
+from app.graphs.post_interview.graph import run_post_interview_evaluation
+from app.schemas.report import RetryEvaluationResponse
 from app.schemas.session import (
     LastInterviewerTurn,
     PauseResponse,
@@ -668,6 +672,14 @@ async def submit_turn(
 
                 await stream_db.commit()
 
+                if session_ended_payload is not None and session_ended_payload["has_report"]:
+                    evaluation_bus.reset_session(sess.id)
+                    background_tasks.add_task(
+                        run_post_interview_evaluation,
+                        sess.id,
+                        bool(result_state.get("ended_early")),
+                    )
+
                 # Stream coach feedback (Coach Mode only)
                 coach_fb = result_state.get("latest_coach_feedback")
                 if sess.eval_mode == "coach" and coach_fb:
@@ -771,3 +783,121 @@ async def resume_session(
         else None
     )
     return ResumeSessionResponse(status="in_progress", last_interviewer_turn=last_turn_payload)
+
+
+@router.get("/{session_id}/evaluation-stream")
+async def stream_evaluation_progress(
+    session_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> EventSourceResponse:
+    session = await _get_owned_session(db, session_id, current_user.id, with_details=True)
+
+    if session.status in ("completed", "partial") and session.report is not None:
+
+        async def completed_stream() -> AsyncIterator[ServerSentEvent]:
+            yield ServerSentEvent(
+                event="complete",
+                data=json.dumps(
+                    {
+                        "session_id": str(session.id),
+                        "overall_score": session.overall_score,
+                        "letter_grade": session.letter_grade,
+                    }
+                ),
+            )
+
+        return EventSourceResponse(completed_stream(), headers=_SSE_HEADERS, ping=0)
+
+    if session.status == "failed" or (session.status == "partial" and session.report is None):
+        err_msg = (
+            "Interview ended before any core questions were answered, so no report was generated."
+            if session.status == "partial"
+            else "Evaluation failed. Please retry evaluation."
+        )
+
+        async def error_stream() -> AsyncIterator[ServerSentEvent]:
+            yield ServerSentEvent(
+                event="error",
+                data=json.dumps({"message": err_msg}),
+            )
+
+        return EventSourceResponse(error_stream(), headers=_SSE_HEADERS, ping=0)
+
+    if session.status != "evaluating":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Evaluation is not active for session in status '{session.status}'.",
+        )
+
+    async def progress_stream() -> AsyncIterator[ServerSentEvent]:
+        history, queue = evaluation_bus.subscribe(session_id)
+        try:
+            for ev_name, ev_data in history:
+                yield ServerSentEvent(event=ev_name, data=json.dumps(ev_data))
+                if ev_name in ("complete", "error"):
+                    return
+
+            while True:
+                try:
+                    ev_name, ev_data = await asyncio.wait_for(
+                        queue.get(),
+                        timeout=sse_module.KEEPALIVE_INTERVAL_SEC,
+                    )
+                except TimeoutError:
+                    yield ServerSentEvent(comment="keepalive")
+                    continue
+                yield ServerSentEvent(event=ev_name, data=json.dumps(ev_data))
+                if ev_name in ("complete", "error"):
+                    break
+        finally:
+            evaluation_bus.unsubscribe(session_id, queue)
+
+    return EventSourceResponse(progress_stream(), headers=_SSE_HEADERS, ping=0)
+
+
+@router.post(
+    "/{session_id}/retry-evaluation",
+    response_model=RetryEvaluationResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def retry_evaluation(
+    session_id: uuid.UUID,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> RetryEvaluationResponse:
+    session = await _get_owned_session(db, session_id, current_user.id, with_details=True)
+
+    if session.status == "partial" and session.attempted_core_questions == 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Cannot evaluate a session with zero attempted core questions.",
+        )
+
+    if session.status not in ("failed",) and not (
+        session.status == "partial" and session.report is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot retry evaluation when session status is '{session.status}'.",
+        )
+
+    ended_early = False
+    checkpointer = getattr(request.app.state, "checkpointer", None)
+    if checkpointer is not None:
+        ckpt_tuple = await checkpointer.aget_tuple(
+            {"configurable": {"thread_id": f"session:{session.id}"}}
+        )
+        if ckpt_tuple is not None and ckpt_tuple.checkpoint:
+            channel_vals = ckpt_tuple.checkpoint.get("channel_values") or {}
+            ended_early = bool(channel_vals.get("ended_early", False))
+
+    session.status = "evaluating"
+    session.evaluating_started_at = datetime.now(UTC)
+    await db.commit()
+
+    evaluation_bus.reset_session(session.id)
+    background_tasks.add_task(run_post_interview_evaluation, session.id, ended_early)
+    return RetryEvaluationResponse(status="evaluating")

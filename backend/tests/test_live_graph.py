@@ -63,12 +63,13 @@ async def _live_app_client():
 
     created_session_ids: list[str] = []
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            headers={"Authorization": f"Bearer {token}"},
-        ) as client:
-            yield client, user_id, created_session_ids, checkpointer
+        with patch("app.api.sessions.run_post_interview_evaluation", new=AsyncMock()):
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {token}"},
+            ) as client:
+                yield client, user_id, created_session_ids, checkpointer
     finally:
         for sid in created_session_ids:
             await checkpointer.adelete_thread(f"session:{sid}")

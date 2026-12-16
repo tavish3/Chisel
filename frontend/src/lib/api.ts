@@ -233,6 +233,8 @@ export const sessionsApi = {
     apiFetch<{ status: string }>(`/api/sessions/${id}/pause`, { method: "POST" }),
   resume: (id: string) =>
     apiFetch<ResumeSessionResponse>(`/api/sessions/${id}/resume`, { method: "POST" }),
+  retryEvaluation: (id: string) =>
+    apiFetch<{ status: string }>(`/api/sessions/${id}/retry-evaluation`, { method: "POST" }),
   startStream: (id: string, handlers: LiveSseHandlers, signal?: AbortSignal) =>
     streamPostSse(`/api/sessions/${id}/start`, undefined, handlers, signal),
   turnStream: (

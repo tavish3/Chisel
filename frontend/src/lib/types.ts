@@ -238,7 +238,118 @@ export interface SessionDetailResponse {
   evaluating_started_at: string | null;
   completed_at: string | null;
   turns: SessionTurnItem[];
-  report: Record<string, unknown> | null;
+  report: SessionReportData | null;
+}
+
+export interface PillarScore {
+  pillar: string;
+  score: number;
+  rationale: string;
+}
+
+export interface QuestionEvaluation {
+  question_index: number;
+  question_text: string;
+  score: number;
+  evidence_quote: string;
+  whats_good: string;
+  whats_missing: string;
+  how_to_improve: string;
+  confidence: "high" | "medium" | "low";
+  confidence_reason: string;
+  timed_out: boolean;
+  timeout_diagnosis: string | null;
+  own_voice_rewrite: string;
+}
+
+export interface AreaOfImprovement {
+  area: string;
+  priority: "high" | "medium" | "low";
+  actionable_tip: string;
+}
+
+export interface AnnotatedSegment {
+  turn_index: number;
+  text: string;
+  start_ms: number | null;
+  end_ms: number | null;
+  label: "strong" | "vague" | "missed" | "neutral";
+  tooltip_note: string | null;
+}
+
+export interface RedFlagItem {
+  category:
+    | "badmouthing_employer"
+    | "no_ownership"
+    | "dodged_question"
+    | "missing_metrics"
+    | "overclaiming";
+  severity: "warning" | "critical";
+  evidence_quote: string;
+  explanation: string;
+}
+
+export interface ClosingQuestionsGrade {
+  score: number;
+  feedback: string;
+}
+
+export interface VoiceDeliveryMetrics {
+  average_wpm: number;
+  pace_assessment: "dragging" | "optimal" | "rushing";
+  total_filler_count: number;
+  fillers_per_minute: number;
+  filler_breakdown: Record<string, number>;
+  long_silences: Array<Record<string, unknown>>;
+  rambling_turn_indices: number[];
+  summary: string;
+}
+
+export interface RetakeComparison {
+  parent_session_id: string;
+  retake_type: "polish" | "transfer" | "micro_drill";
+  score_delta: number;
+  pillar_deltas: Record<string, number>;
+  improvements_verified: string[];
+  remaining_gaps: string[];
+  verdict: string;
+}
+
+export interface SessionReportData {
+  id: string;
+  session_id: string;
+  rubric_scores: PillarScore[];
+  question_evaluations: QuestionEvaluation[];
+  annotated_transcript: AnnotatedSegment[];
+  red_flags: RedFlagItem[];
+  areas_of_improvement: AreaOfImprovement[];
+  voice_delivery_metrics: VoiceDeliveryMetrics | null;
+  closing_questions_grade: ClosingQuestionsGrade | null;
+  retake_comparison: RetakeComparison | null;
+  created_at: string;
+}
+
+export interface EvaluationProgressEvent {
+  step:
+    | "audio_delivery"
+    | "rubric_grading"
+    | "rewrites"
+    | "annotations"
+    | "red_flags"
+    | "retake_diff"
+    | "synthesizing";
+  percent: number;
+  message: string;
+}
+
+export interface EvaluationCompleteEvent {
+  session_id: string;
+  overall_score: number;
+  letter_grade: string;
+}
+
+export interface EvaluationErrorEvent {
+  message: string;
 }
 
 export interface ResumeSessionResponse {

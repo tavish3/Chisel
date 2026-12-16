@@ -1,35 +1,905 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { PageShell } from "../components/layout/PageShell";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
-import type { User } from "../lib/types";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "../components/ui/card";
+import { cn } from "../components/ui/utils";
+import { ApiError, sessionsApi } from "../lib/api";
+import type {
+  AnnotatedSegment,
+  EvaluationCompleteEvent,
+  EvaluationErrorEvent,
+  EvaluationProgressEvent,
+  QuestionEvaluation,
+  SessionTurnItem,
+  User,
+} from "../lib/types";
 
 interface PageProps {
   user: User;
 }
 
+type ReportTab = "overview" | "transcript";
+
+const ROUND_LABELS: Record<string, string> = {
+  behavioral: "Behavioral",
+  technical: "Technical",
+  case_study: "Case Study",
+  hr_culture: "HR & Culture",
+};
+
+const PERSONA_LABELS: Record<string, string> = {
+  friendly_peer: "Friendly Peer",
+  skeptical_hiring_manager: "Skeptical Hiring Manager",
+  startup_founder: "Startup Founder",
+  bar_raiser: "Bar Raiser",
+};
+
+const RED_FLAG_LABELS: Record<string, string> = {
+  badmouthing_employer: "Badmouthing Employer",
+  no_ownership: "Lack of Ownership",
+  dodged_question: "Dodged Question",
+  missing_metrics: "Missing Metrics",
+  overclaiming: "Overclaiming",
+};
+
+const PIPELINE_STEPS: Array<{ key: EvaluationProgressEvent["step"]; label: string }> = [
+  { key: "audio_delivery", label: "Preparing Transcript & Pacing" },
+  { key: "rubric_grading", label: "Rubric & Evidence Grading" },
+  { key: "rewrites", label: "Own-Voice Answer Rewrites" },
+  { key: "annotations", label: "Line-by-Line Transcript Annotations" },
+  { key: "red_flags", label: "Red Flag Scan" },
+  { key: "synthesizing", label: "Synthesizing Study Checklist" },
+];
+
+const SEGMENT_STYLES: Record<AnnotatedSegment["label"], string> = {
+  strong: "bg-[var(--signal-green-bg)] text-[var(--signal-green)] border-b border-[var(--signal-green)]",
+  vague: "bg-[var(--signal-amber-bg)] text-[var(--signal-amber)] border-b border-[var(--signal-amber)]",
+  missed: "bg-[var(--signal-red-bg)] text-[var(--signal-red)] border-b border-[var(--signal-red)]",
+  neutral: "bg-[var(--bg-subtle)] text-[var(--ink-primary)] border-b border-[var(--border-hairline)]",
+};
+
+interface TextRun {
+  text: string;
+  segment: AnnotatedSegment | null;
+}
+
+function buildAnnotatedRuns(transcript: string, segments: AnnotatedSegment[]): TextRun[] {
+  if (!transcript || segments.length === 0) {
+    return [{ text: transcript, segment: null }];
+  }
+
+  const matched: Array<{ start: number; end: number; segment: AnnotatedSegment }> = [];
+  for (const seg of segments) {
+    if (!seg.text) continue;
+    const idx = transcript.indexOf(seg.text);
+    if (idx === -1) continue;
+    const start = idx;
+    const end = idx + seg.text.length;
+    const overlaps = matched.some((m) => start < m.end && end > m.start);
+    if (!overlaps) {
+      matched.push({ start, end, segment: seg });
+    }
+  }
+
+  if (matched.length === 0) {
+    return [{ text: transcript, segment: null }];
+  }
+
+  matched.sort((a, b) => a.start - b.start);
+  const runs: TextRun[] = [];
+  let cursor = 0;
+
+  for (const item of matched) {
+    if (item.start > cursor) {
+      runs.push({ text: transcript.slice(cursor, item.start), segment: null });
+    }
+    runs.push({ text: transcript.slice(item.start, item.end), segment: item.segment });
+    cursor = item.end;
+  }
+  if (cursor < transcript.length) {
+    runs.push({ text: transcript.slice(cursor), segment: null });
+  }
+  return runs;
+}
+
+function QuestionCritiqueCard({
+  evaluation,
+  coreTurns,
+}: {
+  evaluation: QuestionEvaluation;
+  coreTurns: SessionTurnItem[];
+}) {
+  const [showRewrite, setShowRewrite] = useState(false);
+
+  const smartClarifications = coreTurns.filter(
+    (t) =>
+      t.speaker === "candidate" &&
+      t.action_type === "clarify" &&
+      t.clarification_quality === "smart",
+  ).length;
+  const probeCount = coreTurns.filter(
+    (t) => t.speaker === "interviewer" && t.action_type === "probe",
+  ).length;
+
+  const confidenceVariant =
+    evaluation.confidence === "high"
+      ? "success"
+      : evaluation.confidence === "medium"
+        ? "warning"
+        : "danger";
+
+  return (
+    <Card data-testid={`question-critique-${evaluation.question_index}`}>
+      <CardHeader className="border-b border-[var(--border-hairline)] pb-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono-tabular text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
+                Question {evaluation.question_index + 1}
+              </span>
+              <Badge variant={confidenceVariant}>
+                {evaluation.confidence.toUpperCase()} Confidence
+              </Badge>
+              {evaluation.timed_out ? <Badge variant="warning">Timed Out</Badge> : null}
+              {smartClarifications > 0 ? (
+                <Badge variant="success">
+                  {smartClarifications} Smart Clarification{smartClarifications > 1 ? "s" : ""}
+                </Badge>
+              ) : null}
+              {probeCount > 0 ? (
+                <Badge>
+                  {probeCount} Probe{probeCount > 1 ? "s" : ""}
+                </Badge>
+              ) : null}
+            </div>
+            <h3 className="font-editorial text-2xl leading-snug text-[var(--ink-primary)]">
+              {evaluation.question_text}
+            </h3>
+            <p className="text-xs text-[var(--ink-secondary)]">{evaluation.confidence_reason}</p>
+          </div>
+          <div className="shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-right">
+            <div className="text-[11px] uppercase tracking-wider text-[var(--ink-secondary)]">
+              Score
+            </div>
+            <div className="font-mono-tabular text-xl font-semibold text-[var(--ink-primary)]">
+              {evaluation.score.toFixed(1)}
+              <span className="text-xs font-normal text-[var(--ink-secondary)]">/10</span>
+            </div>
+          </div>
+        </div>
+      </CardHeader>
+
+      <CardContent className="space-y-4 pt-5">
+        {evaluation.timed_out && evaluation.timeout_diagnosis ? (
+          <div className="rounded-md border border-[#EED9B3] bg-[var(--signal-amber-bg)] px-4 py-3 text-xs text-[var(--signal-amber)]">
+            <span className="font-semibold">Timeout Diagnosis: </span>
+            {evaluation.timeout_diagnosis}
+          </div>
+        ) : null}
+
+        <div className="rounded-md border-l-2 border-[var(--accent-primary)] bg-[var(--bg-canvas)] px-4 py-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
+            Evidence Quote
+          </div>
+          <blockquote className="mt-1 text-sm italic leading-relaxed text-[var(--ink-primary)]">
+            &ldquo;{evaluation.evidence_quote || "No candidate response quote recorded."}&rdquo;
+          </blockquote>
+        </div>
+
+        <div className="grid gap-3 md:grid-cols-3">
+          <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+            <div className="text-xs font-semibold text-[var(--signal-green)]">What&apos;s Good</div>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--ink-primary)]">
+              {evaluation.whats_good}
+            </p>
+          </div>
+          <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+            <div className="text-xs font-semibold text-[var(--signal-amber)]">
+              What&apos;s Missing
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--ink-primary)]">
+              {evaluation.whats_missing}
+            </p>
+          </div>
+          <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
+            <div className="text-xs font-semibold text-[var(--accent-primary)]">
+              How to Improve
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--ink-primary)]">
+              {evaluation.how_to_improve}
+            </p>
+          </div>
+        </div>
+
+        <div className="border-t border-[var(--border-hairline)] pt-3">
+          <Button
+            type="button"
+            variant={showRewrite ? "secondary" : "outline"}
+            size="sm"
+            onClick={() => setShowRewrite((prev) => !prev)}
+          >
+            {showRewrite ? "Hide Rewrite in Your Voice" : "Rewrite in Your Voice"}
+          </Button>
+
+          {showRewrite ? (
+            <div className="mt-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-4">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
+                Your Experience, Tightened
+              </div>
+              <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-[var(--ink-primary)]">
+                {evaluation.own_voice_rewrite}
+              </p>
+            </div>
+          ) : null}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function ReportPage({ user }: PageProps) {
   const { id } = useParams<{ id: string }>();
+  const queryClient = useQueryClient();
+
+  const [activeTab, setActiveTab] = useState<ReportTab>("overview");
+  const [liveProgress, setLiveProgress] = useState<EvaluationProgressEvent | null>(null);
+  const [completedSteps, setCompletedSteps] = useState<string[]>([]);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [activeSegmentNote, setActiveSegmentNote] = useState<AnnotatedSegment | null>(null);
+
+  const {
+    data: session,
+    isLoading,
+    error: fetchError,
+  } = useQuery({
+    queryKey: ["session", id],
+    queryFn: () => sessionsApi.get(id!),
+    enabled: Boolean(id),
+  });
+
+  useEffect(() => {
+    if (!id || !session || session.status !== "evaluating") {
+      return;
+    }
+
+    setStreamError(null);
+    const es = new EventSource(`/api/sessions/${id}/evaluation-stream`);
+
+    const onProgress = (evt: Event) => {
+      const msgEvt = evt as MessageEvent<string>;
+      try {
+        const parsed = JSON.parse(msgEvt.data) as EvaluationProgressEvent;
+        setLiveProgress(parsed);
+        setCompletedSteps((prev) =>
+          prev.includes(parsed.step) ? prev : [...prev, parsed.step],
+        );
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    const onComplete = (evt: Event) => {
+      const msgEvt = evt as MessageEvent<string>;
+      try {
+        JSON.parse(msgEvt.data) as EvaluationCompleteEvent;
+      } catch {
+        // Proceed to refresh regardless
+      }
+      es.close();
+      void queryClient.invalidateQueries({ queryKey: ["session", id] });
+    };
+
+    const onError = (evt: Event) => {
+      if (evt instanceof MessageEvent && evt.data) {
+        try {
+          const parsed = JSON.parse(evt.data) as EvaluationErrorEvent;
+          setStreamError(parsed.message);
+        } catch {
+          setStreamError("Evaluation failed.");
+        }
+        es.close();
+        void queryClient.invalidateQueries({ queryKey: ["session", id] });
+        return;
+      }
+      if (es.readyState === EventSource.CLOSED) {
+        void queryClient.invalidateQueries({ queryKey: ["session", id] });
+      }
+    };
+
+    es.addEventListener("progress", onProgress);
+    es.addEventListener("complete", onComplete);
+    es.addEventListener("error", onError);
+
+    return () => {
+      es.removeEventListener("progress", onProgress);
+      es.removeEventListener("complete", onComplete);
+      es.removeEventListener("error", onError);
+      es.close();
+    };
+  }, [id, session?.status, queryClient]);
+
+  const retryMutation = useMutation({
+    mutationFn: () => sessionsApi.retryEvaluation(id!),
+    onSuccess: () => {
+      setLiveProgress(null);
+      setCompletedSteps([]);
+      setStreamError(null);
+      void queryClient.invalidateQueries({ queryKey: ["session", id] });
+    },
+    onError: (err) => {
+      setStreamError(err instanceof ApiError ? err.message : "Failed to retry evaluation.");
+    },
+  });
+
+  const segmentsByTurn = useMemo(() => {
+    const map = new Map<number, AnnotatedSegment[]>();
+    for (const seg of session?.report?.annotated_transcript ?? []) {
+      const list = map.get(seg.turn_index) ?? [];
+      list.push(seg);
+      map.set(seg.turn_index, list);
+    }
+    return map;
+  }, [session?.report?.annotated_transcript]);
+
+  // Group strictly on phase === "core" so warmup (-1) and closing (-1) never merge into Q1
+  const coreTurnsByQuestion = useMemo(() => {
+    const map = new Map<number, SessionTurnItem[]>();
+    for (const turn of session?.turns ?? []) {
+      if (turn.phase !== "core") continue;
+      const list = map.get(turn.question_index) ?? [];
+      list.push(turn);
+      map.set(turn.question_index, list);
+    }
+    return map;
+  }, [session?.turns]);
+
+  if (isLoading) {
+    return (
+      <PageShell user={user}>
+        <div className="mx-auto max-w-[960px] py-16 text-center text-sm text-[var(--ink-secondary)]">
+          Loading diagnostic report...
+        </div>
+      </PageShell>
+    );
+  }
+
+  if (fetchError || !session) {
+    return (
+      <PageShell user={user}>
+        <Card className="mx-auto max-w-[640px]">
+          <CardContent className="space-y-4 p-6">
+            <p className="text-sm text-[var(--signal-red)]">
+              {fetchError instanceof ApiError ? fetchError.message : "Could not load session report."}
+            </p>
+            <Link to="/">
+              <Button variant="outline">Back to Studio Hub</Button>
+            </Link>
+          </CardContent>
+        </Card>
+      </PageShell>
+    );
+  }
+
+  if (
+    session.status === "setup" ||
+    session.status === "in_progress" ||
+    session.status === "paused"
+  ) {
+    return (
+      <PageShell user={user}>
+        <Card className="mx-auto max-w-[640px]">
+          <CardHeader>
+            <Badge>{session.status}</Badge>
+            <CardTitle className="mt-2">{session.title}</CardTitle>
+            <CardDescription>
+              This interview has not finished yet. Return to the interview room to continue.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Link to={`/session/${session.id}`}>
+              <Button>Return to Interview Room</Button>
+            </Link>
+          </CardContent>
+        </Card>
+      </PageShell>
+    );
+  }
+
+  if (session.status === "partial" && !session.report) {
+    return (
+      <PageShell user={user}>
+        <Card className="mx-auto max-w-[680px]">
+          <CardHeader>
+            <Badge variant="warning">Partial · 0 Core Questions Attempted</Badge>
+            <CardTitle className="mt-2">{session.title}</CardTitle>
+            <CardDescription>
+              You ended this interview before answering any core questions, so no diagnostic report
+              or score was generated.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-wrap gap-3">
+            <Link to="/setup">
+              <Button>Configure New Interview</Button>
+            </Link>
+            <Link to="/">
+              <Button variant="outline">Back to Studio Hub</Button>
+            </Link>
+          </CardContent>
+        </Card>
+      </PageShell>
+    );
+  }
+
+  if (session.status === "failed") {
+    return (
+      <PageShell user={user}>
+        <Card className="mx-auto max-w-[680px] border-[#F0C6C5]">
+          <CardHeader>
+            <Badge variant="danger">Evaluation Failed</Badge>
+            <CardTitle className="mt-2">{session.title}</CardTitle>
+            <CardDescription>
+              {streamError ??
+                "Post-interview grading did not complete cleanly. Your transcript is preserved safely."}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-wrap items-center gap-3">
+            <Button
+              disabled={retryMutation.isPending}
+              onClick={() => retryMutation.mutate()}
+            >
+              {retryMutation.isPending ? "Retrying Evaluation..." : "Retry Evaluation"}
+            </Button>
+            <Link to="/">
+              <Button variant="outline">Back to Studio Hub</Button>
+            </Link>
+          </CardContent>
+        </Card>
+      </PageShell>
+    );
+  }
+
+  if (session.status === "evaluating" || !session.report) {
+    const pct = liveProgress?.percent ?? 8;
+    return (
+      <PageShell user={user}>
+        <Card className="mx-auto max-w-[680px]" data-testid="evaluation-progress-card">
+          <CardHeader>
+            <div className="flex items-center justify-between gap-3">
+              <Badge variant="accent">Evaluating Session</Badge>
+              <span className="font-mono-tabular text-xs font-semibold text-[var(--ink-primary)]">
+                {pct}%
+              </span>
+            </div>
+            <CardTitle className="mt-2">{session.title}</CardTitle>
+            <CardDescription>
+              {liveProgress?.message ?? "Running parallel diagnostic rubric, rewrite, and annotation pipeline..."}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-5">
+            <div className="h-2 w-full overflow-hidden rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
+              <div
+                className="h-full bg-[var(--accent-primary)] transition-all duration-300"
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+
+            <div className="space-y-2">
+              {PIPELINE_STEPS.map((step) => {
+                const isDone = completedSteps.includes(step.key);
+                const isCurrent = liveProgress?.step === step.key;
+                return (
+                  <div
+                    key={step.key}
+                    className={cn(
+                      "flex items-center justify-between rounded-md border px-3.5 py-2 text-xs",
+                      isDone
+                        ? "border-[#C3E3D1] bg-[var(--signal-green-bg)]/60 text-[var(--signal-green)]"
+                        : isCurrent
+                          ? "border-[var(--ink-primary)] bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
+                          : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]",
+                    )}
+                  >
+                    <span className="font-medium">{step.label}</span>
+                    <span className="font-mono-tabular">
+                      {isDone ? "Done" : isCurrent ? "Active" : "Pending"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </CardContent>
+        </Card>
+      </PageShell>
+    );
+  }
+
+  const report = session.report;
 
   return (
     <PageShell user={user}>
-      <Card className="mx-auto max-w-[760px]">
-        <CardHeader>
-          <Badge>Route /session/{id}/report</Badge>
-          <CardTitle className="mt-2">Diagnostic Report</CardTitle>
-          <CardDescription>
-            Evidence-backed rubric scores, annotated transcript, and voice delivery diagnostics
-            arrive in Phases 3 and 4.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <Link to="/">
-            <Button variant="outline">Back to Studio Hub</Button>
+      <div className="mx-auto max-w-[980px] space-y-6">
+        {/* Editorial Report Header */}
+        <div className="flex flex-wrap items-end justify-between gap-6 border-b border-[var(--border-hairline)] pb-6">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant={session.eval_mode === "coach" ? "accent" : "default"}>
+                {session.eval_mode === "coach" ? "Coach Mode" : "Exam Mode"}
+              </Badge>
+              <Badge>{ROUND_LABELS[session.round_type] ?? session.round_type}</Badge>
+              {session.status === "partial" ? (
+                <Badge variant="warning">Partial · Ended Early</Badge>
+              ) : null}
+              {session.stretch_role_coaching ? (
+                <Badge variant="accent">Stretch Coaching</Badge>
+              ) : null}
+            </div>
+            <h1 className="font-editorial text-4xl leading-tight text-[var(--ink-primary)]">
+              {session.title}
+            </h1>
+            <p className="text-xs text-[var(--ink-secondary)]">
+              {session.target_role} · {PERSONA_LABELS[session.persona] ?? session.persona} ·{" "}
+              {session.attempted_core_questions} core question
+              {session.attempted_core_questions === 1 ? "" : "s"} evaluated
+            </p>
+          </div>
+
+          <div
+            data-testid="report-grade-header"
+            className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-4 text-right"
+          >
+            <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--ink-secondary)]">
+              Overall Diagnostic
+            </div>
+            <div className="mt-1 font-editorial text-5xl leading-none text-[var(--ink-primary)]">
+              {session.letter_grade ?? "—"}
+              <span className="mx-2 text-[var(--ink-secondary)]">·</span>
+              <span className="font-mono-tabular text-4xl">
+                {session.overall_score ?? 0}/100
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="Diagnostic report sections"
+            className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "overview"}
+              onClick={() => setActiveTab("overview")}
+              className={cn(
+                "rounded px-4 py-1.5 text-xs font-medium transition-colors cursor-pointer",
+                activeTab === "overview"
+                  ? "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-primary)]"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+              )}
+            >
+              Overview
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "transcript"}
+              onClick={() => setActiveTab("transcript")}
+              className={cn(
+                "rounded px-4 py-1.5 text-xs font-medium transition-colors cursor-pointer",
+                activeTab === "transcript"
+                  ? "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-primary)]"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+              )}
+            >
+              Transcript &amp; Critique
+            </button>
+          </div>
+
+          <Link to="/setup">
+            <Button variant="outline" size="sm">
+              New Practice Session
+            </Button>
           </Link>
-        </CardContent>
-      </Card>
+        </div>
+
+        {activeTab === "overview" ? (
+          <div className="space-y-6">
+            {/* 5 Rubric Pillars */}
+            <Card>
+              <CardHeader>
+                <CardTitle>Rubric Breakdown</CardTitle>
+                <CardDescription>
+                  Five round-specific pillars scored 0.0 to 10.0 against{" "}
+                  {session.target_level.toUpperCase()} expectations.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {report.rubric_scores.map((pillar) => {
+                  const pct = Math.max(0, Math.min(100, pillar.score * 10));
+                  return (
+                    <div
+                      key={pillar.pillar}
+                      className="space-y-1.5 border-b border-[var(--border-hairline)] pb-4 last:border-b-0 last:pb-0"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-sm">
+                        <span className="font-semibold text-[var(--ink-primary)]">
+                          {pillar.pillar}
+                        </span>
+                        <span className="font-mono-tabular font-semibold text-[var(--ink-primary)]">
+                          {pillar.score.toFixed(1)}/10
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
+                        <div
+                          className="h-full bg-[var(--accent-primary)]"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
+                        {pillar.rationale}
+                      </p>
+                    </div>
+                  );
+                })}
+              </CardContent>
+            </Card>
+
+            <div className="grid gap-6 lg:grid-cols-12">
+              {/* Areas of Improvement */}
+              <Card className="lg:col-span-7">
+                <CardHeader>
+                  <CardTitle>Areas of Improvement</CardTitle>
+                  <CardDescription>
+                    Highest-leverage adjustments synthesized into your study checklist.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  {report.areas_of_improvement.length === 0 ? (
+                    <p className="text-xs text-[var(--ink-secondary)]">
+                      No priority improvement areas returned.
+                    </p>
+                  ) : (
+                    report.areas_of_improvement.map((item, idx) => (
+                      <div
+                        key={`${item.area}-${idx}`}
+                        className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-[var(--ink-primary)]">
+                            {item.area}
+                          </span>
+                          <Badge
+                            variant={
+                              item.priority === "high"
+                                ? "danger"
+                                : item.priority === "medium"
+                                  ? "warning"
+                                  : "default"
+                            }
+                          >
+                            {item.priority} priority
+                          </Badge>
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                          {item.actionable_tip}
+                        </p>
+                      </div>
+                    ))
+                  )}
+                </CardContent>
+              </Card>
+
+              {/* Red Flags + Closing Questions Grade */}
+              <div className="space-y-6 lg:col-span-5">
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Red Flag Scan</CardTitle>
+                    <CardDescription>
+                      Signals that could raise concern in a real hiring debrief.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    {report.red_flags.length === 0 ? (
+                      <div className="rounded-md border border-[#C3E3D1] bg-[var(--signal-green-bg)] px-3.5 py-3 text-xs text-[var(--signal-green)]">
+                        No red flags detected across your responses.
+                      </div>
+                    ) : (
+                      report.red_flags.map((rf, idx) => (
+                        <div
+                          key={`${rf.category}-${idx}`}
+                          className={cn(
+                            "rounded-md border p-3.5 text-xs",
+                            rf.severity === "critical"
+                              ? "border-[#F0C6C5] bg-[var(--signal-red-bg)]"
+                              : "border-[#EED9B3] bg-[var(--signal-amber-bg)]",
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[var(--ink-primary)]">
+                              {RED_FLAG_LABELS[rf.category] ?? rf.category}
+                            </span>
+                            <Badge variant={rf.severity === "critical" ? "danger" : "warning"}>
+                              {rf.severity}
+                            </Badge>
+                          </div>
+                          {rf.evidence_quote ? (
+                            <p className="mt-1.5 italic text-[var(--ink-primary)]">
+                              &ldquo;{rf.evidence_quote}&rdquo;
+                            </p>
+                          ) : null}
+                          <p className="mt-1 text-[var(--ink-secondary)]">{rf.explanation}</p>
+                        </div>
+                      ))
+                    )}
+                  </CardContent>
+                </Card>
+
+                {report.closing_questions_grade ? (
+                  <Card>
+                    <CardHeader>
+                      <div className="flex items-center justify-between gap-2">
+                        <CardTitle>Closing Questions</CardTitle>
+                        <span className="font-mono-tabular text-lg font-semibold text-[var(--ink-primary)]">
+                          {report.closing_questions_grade.score.toFixed(1)}/10
+                        </span>
+                      </div>
+                      <CardDescription>
+                        Quality of your &ldquo;Questions for Us?&rdquo; engagement.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <p className="text-xs leading-relaxed text-[var(--ink-primary)]">
+                        {report.closing_questions_grade.feedback}
+                      </p>
+                    </CardContent>
+                  </Card>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-6">
+            {/* Annotated Transcript */}
+            <Card>
+              <CardHeader>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <CardTitle>Annotated Transcript</CardTitle>
+                    <CardDescription>
+                      Hover or click any highlighted span to read line-level diagnostic notes.
+                    </CardDescription>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="rounded px-2 py-0.5 bg-[var(--signal-green-bg)] text-[var(--signal-green)] font-medium">
+                      Strong
+                    </span>
+                    <span className="rounded px-2 py-0.5 bg-[var(--signal-amber-bg)] text-[var(--signal-amber)] font-medium">
+                      Vague
+                    </span>
+                    <span className="rounded px-2 py-0.5 bg-[var(--signal-red-bg)] text-[var(--signal-red)] font-medium">
+                      Missed
+                    </span>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {activeSegmentNote?.tooltip_note ? (
+                  <div className="flex items-start justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-3 text-xs">
+                    <div>
+                      <span className="font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
+                        Annotation Note ({activeSegmentNote.label}):{" "}
+                      </span>
+                      <span className="text-[var(--ink-primary)]">
+                        {activeSegmentNote.tooltip_note}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveSegmentNote(null)}
+                      className="text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                ) : null}
+
+                <div className="space-y-4">
+                  {session.turns.map((turn) => {
+                    const isInterviewer = turn.speaker === "interviewer";
+                    const segs = isInterviewer ? [] : segmentsByTurn.get(turn.turn_index) ?? [];
+                    const runs = buildAnnotatedRuns(turn.transcript, segs);
+                    const phaseBadge =
+                      turn.phase === "warmup"
+                        ? "Warm-Up"
+                        : turn.phase === "closing"
+                          ? "Closing"
+                          : `Core Q${turn.question_index + 1}`;
+
+                    return (
+                      <div
+                        key={turn.id}
+                        className={cn(
+                          "space-y-1.5",
+                          isInterviewer
+                            ? "border-l-2 border-[var(--accent-primary)] pl-4"
+                            : "rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4",
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-semibold text-[var(--ink-primary)]">
+                            {isInterviewer
+                              ? PERSONA_LABELS[session.persona] ?? "Interviewer"
+                              : user.display_name}
+                          </span>
+                          <Badge>{phaseBadge}</Badge>
+                          <Badge>{turn.action_type}</Badge>
+                          {turn.timed_out ? <Badge variant="warning">Timed Out</Badge> : null}
+                          {turn.clarification_quality === "smart" ? (
+                            <Badge variant="success">Smart Clarification</Badge>
+                          ) : null}
+                        </div>
+
+                        <p className="whitespace-pre-wrap text-sm leading-relaxed text-[var(--ink-primary)]">
+                          {runs.map((run, idx) =>
+                            run.segment ? (
+                              <button
+                                key={`${turn.turn_index}-${idx}`}
+                                type="button"
+                                title={run.segment.tooltip_note ?? run.segment.label}
+                                onClick={() => setActiveSegmentNote(run.segment)}
+                                className={cn(
+                                  "rounded-sm px-0.5 text-left transition-opacity hover:opacity-85 cursor-pointer",
+                                  SEGMENT_STYLES[run.segment.label],
+                                )}
+                              >
+                                {run.text}
+                              </button>
+                            ) : (
+                              <span key={`${turn.turn_index}-${idx}`}>{run.text}</span>
+                            ),
+                          )}
+                        </p>
+
+                        {turn.scratchpad_snapshot ? (
+                          <pre className="mt-2 overflow-x-auto rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 font-mono-tabular text-xs text-[var(--ink-primary)]">
+                            {turn.scratchpad_snapshot}
+                          </pre>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Per-Question 4-Part Evidence Critique Cards */}
+            <div className="space-y-4">
+              <h2 className="font-editorial text-3xl text-[var(--ink-primary)]">
+                Per-Question Evidence Critique
+              </h2>
+              {report.question_evaluations.map((qEval) => (
+                <QuestionCritiqueCard
+                  key={qEval.question_index}
+                  evaluation={qEval}
+                  coreTurns={coreTurnsByQuestion.get(qEval.question_index) ?? []}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
     </PageShell>
   );
 }

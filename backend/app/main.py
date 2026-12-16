@@ -5,11 +5,30 @@ from fastapi import FastAPI
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from sqlalchemy import func, text, update
 
 from app.api import auth, health, presets, resumes, sessions
 from app.core.config import settings
-from app.db.session import engine
+from app.db.models import InterviewSession
+from app.db.session import async_session_maker, engine
 from app.graphs.live_interview.graph import build_live_interview_graph
+
+
+async def recover_orphaned_evaluations() -> int:
+    """Mark any session stuck in 'evaluating' for >5 minutes as 'failed'."""
+    async with async_session_maker() as db:
+        result = await db.execute(
+            update(InterviewSession)
+            .where(
+                InterviewSession.status == "evaluating",
+                InterviewSession.evaluating_started_at.is_not(None),
+                InterviewSession.evaluating_started_at
+                < func.now() - text("INTERVAL '5 minutes'"),
+            )
+            .values(status="failed")
+        )
+        await db.commit()
+        return int(result.rowcount or 0)
 
 
 @asynccontextmanager
@@ -27,6 +46,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.checkpointer_pool = pool
     app.state.checkpointer = checkpointer
     app.state.live_interview_graph = build_live_interview_graph(checkpointer=checkpointer)
+    await recover_orphaned_evaluations()
 
     try:
         yield

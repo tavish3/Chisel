@@ -1,0 +1,832 @@
+import logging
+import re
+import uuid
+from datetime import UTC, datetime
+from difflib import SequenceMatcher
+from typing import Any
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from sqlalchemy import select
+
+from app.core.sse import evaluation_bus
+from app.db.models import InterviewSession, SessionReport, StudyChecklistItem
+from app.db.session import async_session_maker
+from app.graphs.post_interview.state import PostInterviewState
+from app.schemas.report import (
+    AnnotatedSegment,
+    OwnVoiceRewritesResult,
+    PillarScore,
+    QuestionEvaluation,
+    RedFlagsResult,
+    RubricGradingResult,
+    SynthesisResult,
+    TranscriptAnnotationsResult,
+)
+from app.services.gemini_client import (
+    MODEL_FLASH_LITE,
+    MODEL_HYDROGEN,
+    ainvoke_with_retry_and_fallback,
+)
+from app.services.presets import PERSONA_BY_ID, ROUND_CONFIGS
+
+logger = logging.getLogger(__name__)
+
+_WORD_SPAN_RE = re.compile(r"\S+")
+_NON_WORD_RE = re.compile(r"[^\w]")
+
+_DEFAULT_TIMEOUT_DIAGNOSIS = (
+    "Response hit the answer time limit before reaching a complete conclusion. "
+    "Lead with the headline result or architectural decision in the first 20 seconds."
+)
+
+
+def compute_overall_score(rubric_scores: list[PillarScore] | list[dict[str, Any]]) -> int:
+    """Compute deterministic 0..100 score from 0..10 rubric pillar scores."""
+    if not rubric_scores:
+        return 0
+    scores: list[float] = []
+    for item in rubric_scores:
+        val = item["score"] if isinstance(item, dict) else item.score
+        scores.append(max(0.0, min(10.0, float(val))))
+    raw = (sum(scores) / (len(scores) * 10.0)) * 100.0
+    return max(0, min(100, round(raw)))
+
+
+def compute_letter_grade(overall_score: int) -> str:
+    """Map numeric overall_score (0..100) to the exact spec letter grade scale."""
+    if overall_score >= 93:
+        return "A+"
+    if overall_score >= 88:
+        return "A"
+    if overall_score >= 83:
+        return "A-"
+    if overall_score >= 78:
+        return "B+"
+    if overall_score >= 73:
+        return "B"
+    if overall_score >= 68:
+        return "B-"
+    if overall_score >= 63:
+        return "C+"
+    if overall_score >= 58:
+        return "C"
+    if overall_score >= 50:
+        return "D"
+    return "F"
+
+
+def _tokenize_with_spans(text: str) -> list[tuple[int, int, str]]:
+    tokens: list[tuple[int, int, str]] = []
+    for match in _WORD_SPAN_RE.finditer(text):
+        raw_tok = match.group(0)
+        norm = _NON_WORD_RE.sub("", raw_tok.lower()) or raw_tok.lower()
+        tokens.append((match.start(), match.end(), norm))
+    return tokens
+
+
+def _fallback_verbatim_excerpt(text: str, max_chars: int = 180) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cutoff = cleaned.rfind(" ", 0, max_chars)
+    if cutoff <= 40:
+        cutoff = max_chars
+    return cleaned[:cutoff].rstrip()
+
+
+def snap_evidence_quote(quote: str, candidate_texts: list[str]) -> str:
+    """Verify or fuzzy-snap an evidence_quote to a verbatim substring of candidate_texts."""
+    non_empty = [txt for txt in candidate_texts if txt and txt.strip()]
+    if not non_empty:
+        return ""
+
+    q = (quote or "").strip()
+    if q:
+        for txt in non_empty:
+            if q in txt:
+                return q
+
+        q_tokens = [
+            _NON_WORD_RE.sub("", tok.lower()) or tok.lower()
+            for tok in q.split()
+            if tok.strip()
+        ]
+        if q_tokens:
+            q_len = len(q_tokens)
+            best_ratio = 0.0
+            best_slice = ""
+
+            for txt in non_empty:
+                t_tokens = _tokenize_with_spans(txt)
+                n = len(t_tokens)
+                if n == 0:
+                    continue
+                t_norms = [tok[2] for tok in t_tokens]
+
+                # Exact normalized token-sequence check first
+                if q_len <= n:
+                    for i in range(n - q_len + 1):
+                        if t_norms[i : i + q_len] == q_tokens:
+                            return txt[t_tokens[i][0] : t_tokens[i + q_len - 1][1]]
+
+                slack = max(2, q_len // 3)
+                w_min = max(1, min(n, q_len - slack))
+                w_max = max(w_min, min(n, q_len + slack))
+
+                if n <= 180:
+                    candidate_starts = range(n)
+                else:
+                    blocks = SequenceMatcher(None, q_tokens, t_norms).get_matching_blocks()
+                    starts_set: set[int] = set()
+                    for block in blocks:
+                        if block.size == 0:
+                            continue
+                        center = max(0, block.b - block.a)
+                        for offset in range(-slack, slack + 1):
+                            pos = center + offset
+                            if 0 <= pos < n:
+                                starts_set.add(pos)
+                    candidate_starts = sorted(starts_set) if starts_set else range(0, n, 4)
+
+                for i in candidate_starts:
+                    for win in range(w_min, w_max + 1):
+                        j = i + win
+                        if j > n:
+                            break
+                        ratio = SequenceMatcher(None, q_tokens, t_norms[i:j]).ratio()
+                        if ratio > best_ratio:
+                            best_ratio = ratio
+                            best_slice = txt[t_tokens[i][0] : t_tokens[j - 1][1]]
+
+            if best_ratio >= 0.40 and best_slice:
+                return best_slice
+
+    return _fallback_verbatim_excerpt(non_empty[0])
+
+
+def _core_candidate_turns_for_question(
+    turns: list[dict[str, Any]],
+    question_index: int,
+) -> list[dict[str, Any]]:
+    return [
+        t
+        for t in turns
+        if t.get("phase") == "core"
+        and t.get("speaker") == "candidate"
+        and int(t.get("question_index", -1)) == question_index
+    ]
+
+
+def _core_candidate_texts_for_question(
+    turns: list[dict[str, Any]],
+    question_index: int,
+) -> list[str]:
+    texts: list[str] = []
+    for t in _core_candidate_turns_for_question(turns, question_index):
+        primary = str(t.get("transcript") or "").strip()
+        if primary:
+            texts.append(primary)
+        else:
+            scratch = str(t.get("scratchpad_snapshot") or "").strip()
+            if scratch:
+                texts.append(scratch)
+    return texts
+
+
+def _attempted_core_question_indices(
+    turns: list[dict[str, Any]],
+    question_plan: list[dict[str, Any]],
+    attempted_core_questions: int,
+) -> list[int]:
+    answered_indices = sorted(
+        {
+            int(t["question_index"])
+            for t in turns
+            if t.get("phase") == "core"
+            and t.get("speaker") == "candidate"
+            and t.get("action_type") == "answer"
+            and int(t.get("question_index", -1)) >= 0
+        }
+    )
+    if answered_indices:
+        return answered_indices
+
+    any_core_indices = sorted(
+        {
+            int(t["question_index"])
+            for t in turns
+            if t.get("phase") == "core"
+            and t.get("speaker") == "candidate"
+            and int(t.get("question_index", -1)) >= 0
+        }
+    )
+    if any_core_indices:
+        return any_core_indices
+
+    if attempted_core_questions > 0:
+        return [
+            int(q.get("index", idx))
+            for idx, q in enumerate(question_plan[:attempted_core_questions])
+        ]
+    return []
+
+
+def _question_text_from_plan(question_plan: list[dict[str, Any]], question_index: int) -> str:
+    for item in question_plan:
+        if int(item.get("index", -1)) == question_index:
+            return str(item.get("question") or "")
+    if 0 <= question_index < len(question_plan):
+        return str(question_plan[question_index].get("question") or "")
+    return f"Core Question {question_index + 1}"
+
+
+def _format_question_turns_block(
+    turns: list[dict[str, Any]],
+    question_index: int,
+    question_text: str,
+) -> str:
+    q_turns = [
+        t
+        for t in turns
+        if t.get("phase") == "core" and int(t.get("question_index", -1)) == question_index
+    ]
+    q_cand_turns = [t for t in q_turns if t.get("speaker") == "candidate"]
+    has_timeout = any(bool(t.get("timed_out")) for t in q_cand_turns)
+    smart_clarifications = sum(
+        1
+        for t in q_cand_turns
+        if t.get("action_type") == "clarify" and t.get("clarification_quality") == "smart"
+    )
+    lines = [
+        f"=== Core Question index={question_index} ===",
+        f"Question: {question_text}",
+        f"Candidate Timed Out: {has_timeout} | Smart Clarifications Asked: {smart_clarifications}",
+    ]
+    for t in q_turns:
+        speaker = "Interviewer" if t.get("speaker") == "interviewer" else "Candidate"
+        action = t.get("action_type", "answer")
+        flags: list[str] = []
+        if t.get("timed_out"):
+            flags.append("timed_out=True")
+        if t.get("clarification_quality"):
+            flags.append(f"clarification_quality={t['clarification_quality']}")
+        flag_str = f" ({', '.join(flags)})" if flags else ""
+        turn_line = (
+            f"[turn_index={t['turn_index']} | {speaker} | {action}{flag_str}]: "
+            f"{t['transcript']}"
+        )
+        lines.append(turn_line)
+        if t.get("scratchpad_snapshot"):
+            lines.append(
+                f"[Scratchpad shared on turn {t['turn_index']}]:\n{t['scratchpad_snapshot']}"
+            )
+    return "\n".join(lines)
+
+
+def _format_all_candidate_turns(turns: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for t in turns:
+        if t.get("speaker") != "candidate":
+            continue
+        lines.append(
+            f"[turn_index={t['turn_index']} | phase={t.get('phase')} | "
+            f"question_index={t.get('question_index')} | action={t.get('action_type')} | "
+            f"timed_out={bool(t.get('timed_out'))}]: {t.get('transcript') or ''}"
+        )
+        if t.get("scratchpad_snapshot"):
+            lines.append(f"[Scratchpad on turn {t['turn_index']}]: {t['scratchpad_snapshot']}")
+    return "\n".join(lines)
+
+
+async def audio_delivery_analysis(state: PostInterviewState) -> dict[str, Any]:
+    """Pass-through in Text Mode; Phase 4 adds Pass 2 STT + deterministic delivery metrics."""
+    evaluation_bus.publish_progress(
+        state["session_id"],
+        "audio_delivery",
+        "Preparing transcript and delivery context...",
+        target_percent=12,
+    )
+    if state.get("modality") == "text":
+        return {"voice_delivery_metrics": None}
+    return {"voice_delivery_metrics": None}
+
+
+async def rubric_evidence_grader(state: PostInterviewState) -> dict[str, Any]:
+    """Grade the 5 round pillars and each attempted core question with verbatim evidence."""
+    round_type = state["round_type"]
+    round_cfg = ROUND_CONFIGS[round_type]
+    pillars = list(round_cfg.rubric_pillars)
+    turns = state.get("turns") or []
+    question_plan = state.get("question_plan") or []
+    attempted_indices = _attempted_core_question_indices(
+        turns, question_plan, int(state.get("attempted_core_questions") or 0)
+    )
+    closing_candidate_turns = [
+        t for t in turns if t.get("phase") == "closing" and t.get("speaker") == "candidate"
+    ]
+    closing_turns_all = [t for t in turns if t.get("phase") == "closing"]
+
+    persona_opt = PERSONA_BY_ID.get(state["persona"])
+    persona_label = persona_opt.label if persona_opt else state["persona"]
+
+    system_prompt = (
+        "You are a rigorous, fair interview evaluator producing an evidence-backed diagnostic.\n"
+        f"Target Role: {state['target_role']} | Round Type: {round_cfg.label} | "
+        f"Persona Context: {persona_label} | Company Style: {state['company_style']}\n"
+        f"Candidate Level: {state['candidate_level']} | Target Level: {state['target_level']} | "
+        f"Stretch Role Coaching: {state['stretch_role_coaching']}\n\n"
+        "Strict Grading Rules:\n"
+        f"1. Return EXACTLY 5 PillarScore items in rubric_scores matching these exact pillar names "
+        f"in order: {', '.join(pillars)}. Score each 0.0 to 10.0.\n"
+        "2. Evaluate ONLY the attempted core questions listed below (do NOT include warmup or "
+        "closing turns as core questions). Keep question_index exact (0-based).\n"
+        "3. Explicitly REWARD smart clarifying questions (clarification_quality == 'smart') in "
+        "relevant rubric pillars and whats_good.\n"
+        "4. If Candidate Timed Out is True on a core question, set timed_out=true and write a "
+        "concrete timeout_diagnosis explaining pacing/structure issues; otherwise set "
+        "timed_out=false and timeout_diagnosis=null.\n"
+        "5. Provide a verbatim substring from that question's candidate core turns as "
+        "evidence_quote, plus whats_good, whats_missing, how_to_improve, confidence "
+        "(high|medium|low), and confidence_reason.\n"
+        "6. If stretch_role_coaching is True, grade strictly against target_level expectations "
+        "while tailoring whats_missing/how_to_improve to bridge the seniority gap.\n"
+        "7. For closing_questions_grade: "
+        + (
+            "grade the candidate's closing questions (score 0..10 + feedback)."
+            if closing_candidate_turns
+            else "there were NO candidate closing turns, so return closing_questions_grade=null."
+        )
+    )
+
+    blocks = [
+        _format_question_turns_block(turns, q_idx, _question_text_from_plan(question_plan, q_idx))
+        for q_idx in attempted_indices
+    ]
+    if closing_turns_all:
+        closing_lines = [
+            f"[{t.get('speaker')} | {t.get('action_type')}]: {t.get('transcript')}"
+            for t in closing_turns_all
+        ]
+        blocks.append("=== Closing Phase ===\n" + "\n".join(closing_lines))
+
+    user_content = (
+        f"Context Brief:\n{state.get('context_brief') or {}}\n\n"
+        + "\n\n".join(blocks)
+    )
+
+    result: RubricGradingResult = await ainvoke_with_retry_and_fallback(
+        MODEL_HYDROGEN,
+        [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        structured_schema=RubricGradingResult,
+        thinking_level="high",
+        use_semaphore=True,
+    )
+
+    # Reconcile exact 5 pillars in canonical order
+    by_pillar = {ps.pillar.strip().lower(): ps for ps in result.rubric_scores}
+    normalized_pillars: list[dict[str, Any]] = []
+    for idx, pillar_name in enumerate(pillars):
+        matched = by_pillar.get(pillar_name.lower())
+        if matched is None and idx < len(result.rubric_scores):
+            matched = result.rubric_scores[idx]
+        if matched is not None:
+            normalized_pillars.append(
+                PillarScore(
+                    pillar=pillar_name,
+                    score=round(max(0.0, min(10.0, float(matched.score))), 1),
+                    rationale=matched.rationale.strip(),
+                ).model_dump()
+            )
+        else:
+            normalized_pillars.append(
+                PillarScore(
+                    pillar=pillar_name,
+                    score=5.0,
+                    rationale="Limited signal captured during this round.",
+                ).model_dump()
+            )
+
+    # Align question grades strictly to attempted core indices and deterministic timed_out flag
+    by_q_idx = {qg.question_index: qg for qg in result.question_grades}
+    normalized_grades: list[dict[str, Any]] = []
+    for q_idx in attempted_indices:
+        q_text = _question_text_from_plan(question_plan, q_idx)
+        q_cand_turns = _core_candidate_turns_for_question(turns, q_idx)
+        q_timed_out = any(bool(t.get("timed_out")) for t in q_cand_turns)
+        raw_grade = by_q_idx.get(q_idx)
+
+        if raw_grade is not None:
+            diag = (raw_grade.timeout_diagnosis or "").strip() or None
+            if q_timed_out and not diag:
+                diag = _DEFAULT_TIMEOUT_DIAGNOSIS
+            if not q_timed_out:
+                diag = None
+            normalized_grades.append(
+                raw_grade.model_copy(
+                    update={
+                        "question_index": q_idx,
+                        "question_text": raw_grade.question_text.strip() or q_text,
+                        "score": round(max(0.0, min(10.0, float(raw_grade.score))), 1),
+                        "timed_out": q_timed_out,
+                        "timeout_diagnosis": diag,
+                    }
+                ).model_dump()
+            )
+        else:
+            fallback_texts = _core_candidate_texts_for_question(turns, q_idx)
+            normalized_grades.append(
+                {
+                    "question_index": q_idx,
+                    "question_text": q_text,
+                    "score": 5.0,
+                    "evidence_quote": _fallback_verbatim_excerpt(fallback_texts[0])
+                    if fallback_texts
+                    else "",
+                    "whats_good": "Attempted the core question directly.",
+                    "whats_missing": (
+                        "Additional concrete examples and metrics would strengthen depth."
+                    ),
+                    "how_to_improve": (
+                        "Structure the answer around clear trade-offs and measurable outcomes."
+                    ),
+                    "confidence": "low",
+                    "confidence_reason": "Limited response detail returned during grading.",
+                    "timed_out": q_timed_out,
+                    "timeout_diagnosis": _DEFAULT_TIMEOUT_DIAGNOSIS if q_timed_out else None,
+                }
+            )
+
+    closing_grade = (
+        result.closing_questions_grade.model_dump()
+        if closing_candidate_turns and result.closing_questions_grade is not None
+        else None
+    )
+
+    evaluation_bus.publish_progress(
+        state["session_id"],
+        "rubric_grading",
+        "Graded rubric pillars with transcript evidence...",
+    )
+    return {
+        "rubric_scores": normalized_pillars,
+        "question_grades": normalized_grades,
+        "closing_questions_grade": closing_grade,
+    }
+
+
+async def own_voice_rewriter(state: PostInterviewState) -> dict[str, Any]:
+    """Rewrite each attempted core answer using the candidate's own projects and anecdotes."""
+    turns = state.get("turns") or []
+    question_plan = state.get("question_plan") or []
+    attempted_indices = _attempted_core_question_indices(
+        turns, question_plan, int(state.get("attempted_core_questions") or 0)
+    )
+
+    system_prompt = (
+        "You are an editorial interview coach rewriting candidate responses in THEIR OWN VOICE.\n"
+        f"Target Role: {state['target_role']} | Round Type: {state['round_type']} | "
+        f"Target Level: {state['target_level']}\n"
+        "Rules:\n"
+        "1. Preserve and elevate ONLY the candidate's real projects, technologies, anecdotes, "
+        "and metrics mentioned across the session or resume context—NEVER invent fake metrics "
+        "or substitute generic textbook answers.\n"
+        "2. Tighten structure "
+        "(e.g., crisp STAR or problem -> architecture -> trade-off -> outcome).\n"
+        "3. Return one OwnVoiceRewriteItem per attempted question_index listed below."
+    )
+
+    warmup_context = "\n".join(
+        t.get("transcript") or ""
+        for t in turns
+        if t.get("phase") == "warmup" and t.get("speaker") == "candidate"
+    )
+    blocks = [
+        _format_question_turns_block(turns, q_idx, _question_text_from_plan(question_plan, q_idx))
+        for q_idx in attempted_indices
+    ]
+    user_content = (
+        f"Candidate Context Brief:\n{state.get('context_brief') or {}}\n\n"
+        f"Warm-up Background:\n{warmup_context or 'N/A'}\n\n"
+        + "\n\n".join(blocks)
+    )
+
+    result: OwnVoiceRewritesResult = await ainvoke_with_retry_and_fallback(
+        MODEL_HYDROGEN,
+        [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        structured_schema=OwnVoiceRewritesResult,
+        thinking_level="high",
+        use_semaphore=True,
+    )
+
+    rewrites = {
+        str(item.question_index): item.own_voice_rewrite.strip()
+        for item in result.rewrites
+        if item.own_voice_rewrite.strip()
+    }
+
+    evaluation_bus.publish_progress(
+        state["session_id"],
+        "rewrites",
+        "Crafted rewrites in your own voice...",
+    )
+    return {"own_voice_rewrites": rewrites}
+
+
+async def transcript_annotator(state: PostInterviewState) -> dict[str, Any]:
+    """Annotate verbatim candidate transcript spans with strong/vague/missed/neutral labels."""
+    turns = state.get("turns") or []
+    candidate_turns_by_idx = {
+        int(t["turn_index"]): t
+        for t in turns
+        if t.get("speaker") == "candidate" and str(t.get("transcript") or "").strip()
+    }
+
+    if not candidate_turns_by_idx:
+        evaluation_bus.publish_progress(
+            state["session_id"],
+            "annotations",
+            "Annotated candidate transcript...",
+        )
+        return {"annotated_segments": []}
+
+    system_prompt = (
+        "You are annotating a candidate's interview transcript.\n"
+        f"Target Role: {state['target_role']} | Round Type: {state['round_type']} | "
+        f"Target Level: {state['target_level']}\n"
+        "Rules:\n"
+        "1. Output AnnotatedSegment items referencing exact turn_index values of candidate turns.\n"
+        "2. Each segment.text MUST be an EXACT VERBATIM substring of that turn's transcript.\n"
+        "3. Use label='strong' for concrete metrics/decisions/deep insight, 'vague' for "
+        "hand-wavy claims lacking specifics, 'missed' for missed core requirements or edge cases, "
+        "and 'neutral' for contextual transitions.\n"
+        "4. Include a concise, helpful tooltip_note explaining why the span was flagged."
+    )
+    user_content = _format_all_candidate_turns(turns)
+
+    result: TranscriptAnnotationsResult = await ainvoke_with_retry_and_fallback(
+        MODEL_HYDROGEN,
+        [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        structured_schema=TranscriptAnnotationsResult,
+        thinking_level="high",
+        use_semaphore=True,
+    )
+
+    verified_segments: list[dict[str, Any]] = []
+    for item in result.segments:
+        turn = candidate_turns_by_idx.get(item.turn_index)
+        if turn is None:
+            continue
+        transcript = str(turn.get("transcript") or "")
+        snapped = snap_evidence_quote(item.text, [transcript])
+        if not snapped:
+            continue
+        verified_segments.append(
+            AnnotatedSegment(
+                turn_index=item.turn_index,
+                text=snapped,
+                start_ms=None,
+                end_ms=None,
+                label=item.label,
+                tooltip_note=item.tooltip_note.strip() if item.tooltip_note else None,
+            ).model_dump()
+        )
+
+    evaluation_bus.publish_progress(
+        state["session_id"],
+        "annotations",
+        "Annotated transcript highlights...",
+    )
+    return {"annotated_segments": verified_segments}
+
+
+async def red_flag_detector(state: PostInterviewState) -> dict[str, Any]:
+    """Detect behavioral and technical red flags with verbatim quotes."""
+    turns = state.get("turns") or []
+    candidate_texts = [
+        str(t.get("transcript") or "").strip()
+        for t in turns
+        if t.get("speaker") == "candidate" and str(t.get("transcript") or "").strip()
+    ]
+
+    system_prompt = (
+        "You are scanning an interview transcript for genuine candidate red flags.\n"
+        f"Target Role: {state['target_role']} | Round Type: {state['round_type']} | "
+        f"Target Level: {state['target_level']}\n"
+        "Allowed categories ONLY: badmouthing_employer, no_ownership, dodged_question, "
+        "missing_metrics, overclaiming.\n"
+        "Rules:\n"
+        "1. Only report real, evidence-backed red flags (return an empty list if none exist).\n"
+        "2. Set severity to 'warning' or 'critical'.\n"
+        "3. Provide a verbatim candidate quote in evidence_quote and a clear explanation."
+    )
+    user_content = _format_all_candidate_turns(turns) or "No candidate turns recorded."
+
+    result: RedFlagsResult = await ainvoke_with_retry_and_fallback(
+        MODEL_HYDROGEN,
+        [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        structured_schema=RedFlagsResult,
+        thinking_level="high",
+        use_semaphore=True,
+    )
+
+    verified_flags: list[dict[str, Any]] = []
+    for rf in result.red_flags:
+        snapped = snap_evidence_quote(rf.evidence_quote, candidate_texts) if candidate_texts else ""
+        verified_flags.append(
+            rf.model_copy(update={"evidence_quote": snapped or rf.evidence_quote}).model_dump()
+        )
+
+    evaluation_bus.publish_progress(
+        state["session_id"],
+        "red_flags",
+        "Completed red flag scan...",
+    )
+    return {"red_flags": verified_flags}
+
+
+async def retake_diff_and_synthesize(state: PostInterviewState) -> dict[str, Any]:
+    """Merge specialist outputs, snap core quotes, synthesize areas + checklist, and persist."""
+    session_id_str = state["session_id"]
+    session_uuid = uuid.UUID(session_id_str)
+    user_uuid = uuid.UUID(state["user_id"])
+    turns = state.get("turns") or []
+
+    retake_comparison: dict[str, Any] | None = None
+    if state.get("parent_session_id"):
+        evaluation_bus.publish_progress(
+            session_id_str,
+            "retake_diff",
+            "Comparing performance against parent session...",
+            target_percent=84,
+        )
+        # RetakeComparison LLM diffing is wired in Phase 5.
+
+    evaluation_bus.publish_progress(
+        session_id_str,
+        "synthesizing",
+        "Synthesizing report and study checklist...",
+        target_percent=92,
+    )
+
+    rubric_scores = state.get("rubric_scores") or []
+    overall_score = compute_overall_score(rubric_scores)
+    letter_grade = compute_letter_grade(overall_score)
+
+    own_voice_rewrites = state.get("own_voice_rewrites") or {}
+    question_grades = state.get("question_grades") or []
+    question_evaluations: list[dict[str, Any]] = []
+
+    for qg in question_grades:
+        q_idx = int(qg["question_index"])
+        core_texts = _core_candidate_texts_for_question(turns, q_idx)
+        snapped_quote = snap_evidence_quote(str(qg.get("evidence_quote") or ""), core_texts)
+        rewrite = (own_voice_rewrites.get(str(q_idx)) or "").strip()
+        if not rewrite:
+            base = core_texts[0] if core_texts else ""
+            rewrite = (
+                f"Direct structure using your own example: {base[:280]}"
+                if base
+                else "Lead with the core decision, constraints, and measurable impact."
+            )
+
+        q_eval = QuestionEvaluation(
+            question_index=q_idx,
+            question_text=str(qg.get("question_text") or ""),
+            score=float(qg.get("score") or 0.0),
+            evidence_quote=snapped_quote,
+            whats_good=str(qg.get("whats_good") or ""),
+            whats_missing=str(qg.get("whats_missing") or ""),
+            how_to_improve=str(qg.get("how_to_improve") or ""),
+            confidence=qg.get("confidence") or "medium",
+            confidence_reason=str(qg.get("confidence_reason") or ""),
+            timed_out=bool(qg.get("timed_out", False)),
+            timeout_diagnosis=qg.get("timeout_diagnosis"),
+            own_voice_rewrite=rewrite,
+        )
+        question_evaluations.append(q_eval.model_dump())
+
+    async with async_session_maker() as db:
+        existing_items_rows = (
+            await db.execute(
+                select(StudyChecklistItem).where(
+                    StudyChecklistItem.user_id == user_uuid,
+                    StudyChecklistItem.target_role == state["target_role"],
+                )
+            )
+        ).scalars().all()
+
+        existing_summary = [
+            f"- [{item.topic}] {item.action_item}" for item in existing_items_rows[:30]
+        ]
+        synth_system = (
+            "You synthesize prioritized areas of improvement and deduplicate checklist items.\n"
+            f"Target Role: {state['target_role']} | Round Type: {state['round_type']} | "
+            f"Overall Score: {overall_score}/100 ({letter_grade})\n"
+            "Rules:\n"
+            "1. Output 2-5 concise AreaOfImprovement items (priority: high|medium|low).\n"
+            "2. Propose new_checklist_items ({topic, action_item}) ONLY if not already covered "
+            "by the user's existing checklist items below."
+        )
+        synth_user = (
+            f"Rubric Scores:\n{rubric_scores}\n\n"
+            f"Question Evaluations:\n{question_evaluations}\n\n"
+            f"Red Flags:\n{state.get('red_flags') or []}\n\n"
+            f"Existing Study Checklist Items for {state['target_role']}:\n"
+            + ("\n".join(existing_summary) if existing_summary else "None yet.")
+        )
+
+        synthesis: SynthesisResult = await ainvoke_with_retry_and_fallback(
+            MODEL_FLASH_LITE,
+            [SystemMessage(content=synth_system), HumanMessage(content=synth_user)],
+            structured_schema=SynthesisResult,
+        )
+
+        areas_dicts = [area.model_dump() for area in synthesis.areas_of_improvement]
+        seen_keys = {
+            (item.topic.strip().lower(), item.action_item.strip().lower())
+            for item in existing_items_rows
+        }
+        for suggestion in synthesis.new_checklist_items:
+            topic_clean = suggestion.topic.strip()
+            action_clean = suggestion.action_item.strip()
+            if not topic_clean or not action_clean:
+                continue
+            dedup_key = (topic_clean.lower(), action_clean.lower())
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            db.add(
+                StudyChecklistItem(
+                    user_id=user_uuid,
+                    source_session_id=session_uuid,
+                    target_role=state["target_role"],
+                    topic=topic_clean,
+                    action_item=action_clean,
+                    is_completed=False,
+                )
+            )
+
+        existing_report = (
+            await db.execute(
+                select(SessionReport).where(SessionReport.session_id == session_uuid)
+            )
+        ).scalar_one_or_none()
+
+        annotated_transcript = state.get("annotated_segments") or []
+        red_flags = state.get("red_flags") or []
+        voice_metrics = state.get("voice_delivery_metrics")
+        closing_grade = state.get("closing_questions_grade")
+
+        if existing_report is not None:
+            existing_report.rubric_scores = rubric_scores
+            existing_report.question_evaluations = question_evaluations
+            existing_report.annotated_transcript = annotated_transcript
+            existing_report.red_flags = red_flags
+            existing_report.areas_of_improvement = areas_dicts
+            existing_report.voice_delivery_metrics = voice_metrics
+            existing_report.closing_questions_grade = closing_grade
+            existing_report.retake_comparison = retake_comparison
+        else:
+            db.add(
+                SessionReport(
+                    session_id=session_uuid,
+                    rubric_scores=rubric_scores,
+                    question_evaluations=question_evaluations,
+                    annotated_transcript=annotated_transcript,
+                    red_flags=red_flags,
+                    areas_of_improvement=areas_dicts,
+                    voice_delivery_metrics=voice_metrics,
+                    closing_questions_grade=closing_grade,
+                    retake_comparison=retake_comparison,
+                )
+            )
+
+        db_session = (
+            await db.execute(
+                select(InterviewSession).where(InterviewSession.id == session_uuid)
+            )
+        ).scalar_one()
+        db_session.status = "partial" if state.get("ended_early") else "completed"
+        db_session.overall_score = overall_score
+        db_session.letter_grade = letter_grade
+        db_session.completed_at = datetime.now(UTC)
+
+        await db.commit()
+
+    evaluation_bus.publish(
+        session_id_str,
+        "complete",
+        {
+            "session_id": session_id_str,
+            "overall_score": overall_score,
+            "letter_grade": letter_grade,
+        },
+    )
+
+    return {
+        "overall_score": overall_score,
+        "letter_grade": letter_grade,
+        "question_evaluations": question_evaluations,
+        "areas_of_improvement": areas_dicts,
+        "retake_comparison": retake_comparison,
+    }
