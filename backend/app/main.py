@@ -7,7 +7,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import func, text, update
 
-from app.api import audio, auth, health, presets, resumes, sessions
+from app.api import analytics, audio, auth, checklist, health, presets, resumes, sessions, stories
 from app.core.config import settings
 from app.db.models import InterviewSession
 from app.db.session import async_session_maker, engine
@@ -62,3 +62,6 @@ app.include_router(presets.router, prefix="/api")
 app.include_router(resumes.router, prefix="/api")
 app.include_router(sessions.router, prefix="/api")
 app.include_router(audio.router, prefix="/api")
+app.include_router(analytics.router, prefix="/api")
+app.include_router(stories.router, prefix="/api")
+app.include_router(checklist.router, prefix="/api")

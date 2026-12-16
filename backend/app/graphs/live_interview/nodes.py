@@ -178,7 +178,13 @@ async def plan_session(state: LiveInterviewState) -> dict[str, Any]:
     question_plan: list[dict] = []
 
     if retake_type == "polish" and parent_plan:
-        for i, item in enumerate(parent_plan):
+        limit = state.get("parent_attempted_core_questions")
+        source_plan = (
+            parent_plan[:limit]
+            if isinstance(limit, int) and limit > 0
+            else parent_plan
+        )
+        for i, item in enumerate(source_plan):
             question_plan.append(
                 {
                     "index": i,
@@ -188,8 +194,14 @@ async def plan_session(state: LiveInterviewState) -> dict[str, Any]:
                 }
             )
     elif retake_type == "micro_drill" and parent_plan:
-        selected = set(context_brief.get("selected_question_indices") or [])
-        filtered = [q for q in parent_plan if q.get("index") in selected] or parent_plan[:2]
+        raw_selected = [int(idx) for idx in (context_brief.get("selected_question_indices") or [])]
+        by_idx = {
+            int(q.get("index", pos)): q
+            for pos, q in enumerate(parent_plan)
+        }
+        filtered = [by_idx[idx] for idx in raw_selected if idx in by_idx]
+        if not filtered:
+            filtered = parent_plan[:2]
         for i, item in enumerate(filtered):
             question_plan.append(
                 {
@@ -273,6 +285,11 @@ async def plan_session(state: LiveInterviewState) -> dict[str, Any]:
 
     if warmup_enabled:
         opening_reply = _warmup_prompt(persona, target_role)
+    elif retake_type == "micro_drill":
+        opening_reply = (
+            "Welcome back for a focused micro-drill. Let's sharpen your answer on this "
+            f"question: {question_plan[0]['question']}"
+        )
     else:
         opening_reply = _opening_greeting(persona, question_plan[0]["question"])
 
@@ -597,6 +614,15 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
         f"Recent conversation:\n{_format_recent_history(messages, 6)}",
         f"Candidate message: {candidate_text or ('[Timed out]' if timed_out else '')}",
     ]
+    if state.get("retake_type") == "micro_drill" and phase == "core":
+        notes = state.get("micro_drill_notes") or []
+        matching_note = notes[q_idx] if 0 <= q_idx < len(notes) else None
+        if matching_note:
+            user_parts.append(
+                "Prior Micro-Drill Gap Notes (probe whether the candidate closed these gaps):\n"
+                f"- What was missing: {matching_note.get('whats_missing') or 'N/A'}\n"
+                f"- How to improve: {matching_note.get('how_to_improve') or 'N/A'}"
+            )
     if scratchpad_snapshot:
         user_parts.append(f"Candidate shared scratchpad:\n{scratchpad_snapshot[:3000]}")
 

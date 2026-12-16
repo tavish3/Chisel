@@ -3,7 +3,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 from typing import Annotated, Any
 
 from fastapi import (
@@ -39,6 +39,7 @@ from app.schemas.session import (
     LastInterviewerTurn,
     PauseResponse,
     ResumeSessionResponse,
+    RetakeCreateRequest,
     SessionCreatedResponse,
     SessionCreateRequest,
     SessionDetailResponse,
@@ -331,17 +332,76 @@ async def create_session(
     )
 
 
+def _parse_date_bound(raw: str, *, end_of_day: bool) -> datetime:
+    cleaned = raw.strip()
+    if len(cleaned) == 10 and "T" not in cleaned and " " not in cleaned:
+        try:
+            d = date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid date parameter '{raw}'. Expected YYYY-MM-DD or ISO datetime.",
+            ) from exc
+        bound_time = time(23, 59, 59, 999999) if end_of_day else time(0, 0, 0, 0)
+        return datetime.combine(d, bound_time, tzinfo=UTC)
+
+    try:
+        parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid datetime parameter '{raw}'.",
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _build_retake_title(parent_title: str, retake_type: str) -> str:
+    base = parent_title
+    for suffix in (" (Polish Retake)", " (Transfer Retake)", " (Micro-Drill)"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    label_map = {
+        "polish": "Polish Retake",
+        "transfer": "Transfer Retake",
+        "micro_drill": "Micro-Drill",
+    }
+    return f"{base} ({label_map[retake_type]})"
+
+
 @router.get("", response_model=SessionListResponse)
 async def list_sessions(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
+    role: str | None = None,
+    round_type: str | None = None,
+    modality: str | None = None,
+    eval_mode: str | None = None,
     status_filter: Annotated[str | None, Query(alias="status")] = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     page: Annotated[int, Query(ge=1)] = 1,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> SessionListResponse:
-    filters = [InterviewSession.user_id == current_user.id]
-    if status_filter:
-        filters.append(InterviewSession.status == status_filter)
+    filters: list[Any] = [InterviewSession.user_id == current_user.id]
+    if role and role.strip():
+        filters.append(func.lower(InterviewSession.target_role) == role.strip().lower())
+    if round_type and round_type.strip():
+        filters.append(InterviewSession.round_type == round_type.strip())
+    if modality and modality.strip():
+        filters.append(InterviewSession.modality == modality.strip())
+    if eval_mode and eval_mode.strip():
+        filters.append(InterviewSession.eval_mode == eval_mode.strip())
+    if status_filter and status_filter.strip():
+        filters.append(InterviewSession.status == status_filter.strip())
+    if date_from and date_from.strip():
+        filters.append(
+            InterviewSession.created_at >= _parse_date_bound(date_from, end_of_day=False)
+        )
+    if date_to and date_to.strip():
+        filters.append(InterviewSession.created_at <= _parse_date_bound(date_to, end_of_day=True))
 
     count_stmt = select(func.count()).select_from(InterviewSession).where(*filters)
     total = int((await db.execute(count_stmt)).scalar_one())
@@ -510,6 +570,57 @@ async def start_session(
                 if snap and snap.values and snap.values.get("messages"):
                     result_state = snap.values
                 else:
+                    parent_plan: list[dict[str, Any]] | None = None
+                    parent_attempted: int | None = None
+                    micro_drill_notes: list[dict[str, Any]] | None = None
+                    if sess.parent_session_id is not None:
+                        parent_row = (
+                            await stream_db.execute(
+                                select(InterviewSession)
+                                .where(
+                                    InterviewSession.id == sess.parent_session_id,
+                                    InterviewSession.user_id == current_user.id,
+                                )
+                                .options(selectinload(InterviewSession.report))
+                            )
+                        ).scalar_one_or_none()
+                        if parent_row is not None:
+                            parent_plan = list(parent_row.question_plan or [])
+                            parent_attempted = int(parent_row.attempted_core_questions or 0)
+                            if (
+                                sess.retake_type == "micro_drill"
+                                and parent_row.report is not None
+                            ):
+                                selected = [
+                                    int(i)
+                                    for i in (
+                                        (sess.context_brief or {}).get("selected_question_indices")
+                                        or []
+                                    )
+                                ]
+                                by_q_eval = {
+                                    int(qe["question_index"]): qe
+                                    for qe in (parent_row.report.question_evaluations or [])
+                                    if isinstance(qe, dict) and "question_index" in qe
+                                }
+                                micro_drill_notes = [
+                                    {
+                                        "question_index": idx,
+                                        "question_text": str(
+                                            by_q_eval[idx].get("question_text") or ""
+                                        ),
+                                        "score": float(by_q_eval[idx].get("score") or 0.0),
+                                        "whats_missing": str(
+                                            by_q_eval[idx].get("whats_missing") or ""
+                                        ),
+                                        "how_to_improve": str(
+                                            by_q_eval[idx].get("how_to_improve") or ""
+                                        ),
+                                    }
+                                    for idx in selected
+                                    if idx in by_q_eval
+                                ]
+
                     initial_diff = TARGET_LEVEL_RANK.get(sess.target_level, 3)
                     initial_state = {
                         "session_id": str(sess.id),
@@ -551,6 +662,9 @@ async def start_session(
                         "jd_text": sess.jd_text,
                         "custom_description": sess.custom_description,
                         "retake_type": sess.retake_type,
+                        "parent_question_plan": parent_plan,
+                        "parent_attempted_core_questions": parent_attempted,
+                        "micro_drill_notes": micro_drill_notes,
                     }
                     result_state = await graph.ainvoke(initial_state, config=thread_config)
 
@@ -1044,3 +1158,155 @@ async def retry_evaluation(
     evaluation_bus.reset_session(session.id)
     background_tasks.add_task(run_post_interview_evaluation, session.id, ended_early)
     return RetryEvaluationResponse(status="evaluating")
+
+
+@router.post(
+    "/{session_id}/retake",
+    response_model=SessionCreatedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_retake_session(
+    session_id: uuid.UUID,
+    payload: RetakeCreateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> SessionCreatedResponse:
+    parent = await _get_owned_session(db, session_id, current_user.id, with_details=True)
+
+    if (
+        parent.status not in ("completed", "partial")
+        or parent.report is None
+        or parent.attempted_core_questions < 1
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Retakes require a completed or partial parent session with a saved report "
+                "and at least one attempted core question."
+            ),
+        )
+
+    if payload.retake_type in ("polish", "transfer") and parent.retake_type == "micro_drill":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Polish and Transfer retakes cannot be created from a micro-drill session.",
+        )
+
+    child_context = dict(parent.context_brief or {})
+    child_context.pop("selected_question_indices", None)
+
+    if payload.retake_type == "polish":
+        adaptive_difficulty = False
+        length_preset = parent.length_preset
+        warmup_enabled = parent.warmup_enabled
+    elif payload.retake_type == "transfer":
+        adaptive_difficulty = parent.adaptive_difficulty
+        length_preset = parent.length_preset
+        warmup_enabled = parent.warmup_enabled
+    else:
+        raw_indices = payload.question_indices
+        if not raw_indices or not (1 <= len(raw_indices) <= 2):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="micro_drill requires 1 or 2 valid question_indices.",
+            )
+        if len(set(raw_indices)) != len(raw_indices):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="question_indices must be distinct.",
+            )
+
+        plan_indices = {
+            int(item.get("index", pos))
+            for pos, item in enumerate(parent.question_plan or [])
+            if isinstance(item, dict)
+        }
+        evaluated_indices = {
+            int(qe["question_index"])
+            for qe in (parent.report.question_evaluations or [])
+            if isinstance(qe, dict) and "question_index" in qe
+        }
+        for idx in raw_indices:
+            if not (0 <= idx < parent.attempted_core_questions):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Question index {idx} is out of bounds for parent "
+                        f"attempted_core_questions={parent.attempted_core_questions}."
+                    ),
+                )
+            if idx not in plan_indices or idx not in evaluated_indices:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Question index {idx} does not have a saved evaluation in parent.",
+                )
+
+        adaptive_difficulty = False
+        length_preset = None
+        warmup_enabled = False
+        child_context["selected_question_indices"] = list(raw_indices)
+
+    child = InterviewSession(
+        user_id=current_user.id,
+        parent_session_id=parent.id,
+        retake_type=payload.retake_type,
+        preset_id=parent.preset_id,
+        target_role=parent.target_role,
+        title=_build_retake_title(parent.title, payload.retake_type),
+        status="setup",
+        modality=parent.modality,
+        eval_mode=parent.eval_mode,
+        round_type=parent.round_type,
+        persona=parent.persona,
+        company_style=parent.company_style,
+        candidate_level=parent.candidate_level,
+        target_level=parent.target_level,
+        adaptive_difficulty=adaptive_difficulty,
+        length_preset=length_preset,
+        time_limit_sec=parent.time_limit_sec,
+        think_time_sec=parent.think_time_sec,
+        warmup_enabled=warmup_enabled,
+        topic=parent.topic,
+        jd_text=parent.jd_text,
+        custom_description=parent.custom_description,
+        resume_id=parent.resume_id,
+        context_brief=child_context,
+    )
+    db.add(child)
+    await db.commit()
+    await db.refresh(child)
+
+    return SessionCreatedResponse(
+        session_id=child.id,
+        title=child.title,
+        target_role=child.target_role,
+        status=child.status,
+    )
+
+
+@router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_session(
+    session_id: uuid.UUID,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> None:
+    session = await _get_owned_session(db, session_id, current_user.id)
+
+    lock = _session_locks.get(session_id)
+    if lock is not None and lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete session while a turn is being processed.",
+        )
+
+    await db.delete(session)
+    await db.commit()
+
+    storage_provider.delete_session_dir(session_id)
+    evaluation_bus.reset_session(session_id)
+    _session_locks.pop(session_id, None)
+
+    checkpointer = getattr(request.app.state, "checkpointer", None)
+    if checkpointer is not None:
+        await checkpointer.adelete_thread(f"session:{session_id}")

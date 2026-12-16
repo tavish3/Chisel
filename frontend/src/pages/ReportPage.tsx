@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 
 import {
   type AudioSeekRequest,
@@ -17,13 +17,15 @@ import {
   CardTitle,
 } from "../components/ui/card";
 import { cn } from "../components/ui/utils";
-import { ApiError, sessionsApi } from "../lib/api";
+import { ApiError, sessionsApi, storiesApi } from "../lib/api";
+import { unlockSharedAudioGesture } from "../lib/audio/audioPlayer";
 import type {
   AnnotatedSegment,
   EvaluationCompleteEvent,
   EvaluationErrorEvent,
   EvaluationProgressEvent,
   QuestionEvaluation,
+  RetakeType,
   SessionTurnItem,
   User,
 } from "../lib/types";
@@ -70,8 +72,15 @@ const PIPELINE_STEPS: Array<{ key: EvaluationProgressEvent["step"]; label: strin
   { key: "rewrites", label: "Own-Voice Answer Rewrites" },
   { key: "annotations", label: "Line-by-Line Transcript Annotations" },
   { key: "red_flags", label: "Red Flag Scan" },
+  { key: "retake_diff", label: "Comparing Against Parent Session" },
   { key: "synthesizing", label: "Synthesizing Study Checklist" },
 ];
+
+const RETAKE_LABELS: Record<string, string> = {
+  polish: "Polish Retake",
+  transfer: "Transfer Retake",
+  micro_drill: "Micro-Drill",
+};
 
 const SEGMENT_STYLES: Record<AnnotatedSegment["label"], string> = {
   strong: "bg-[var(--signal-green-bg)] text-[var(--signal-green)] border-b border-[var(--signal-green)]",
@@ -261,6 +270,7 @@ function QuestionCritiqueCard({
 
 export function ReportPage({ user }: PageProps) {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const [activeTab, setActiveTab] = useState<ReportTab>("overview");
@@ -269,6 +279,11 @@ export function ReportPage({ user }: PageProps) {
   const [streamError, setStreamError] = useState<string | null>(null);
   const [activeSegmentNote, setActiveSegmentNote] = useState<AnnotatedSegment | null>(null);
   const [seekRequest, setSeekRequest] = useState<AudioSeekRequest | null>(null);
+  const [selectedDrillIndices, setSelectedDrillIndices] = useState<number[]>([]);
+  const [retakeError, setRetakeError] = useState<string | null>(null);
+  const [savingTurnId, setSavingTurnId] = useState<string | null>(null);
+  const [savedStoryTurnIds, setSavedStoryTurnIds] = useState<Record<string, string>>({});
+  const [storySaveError, setStorySaveError] = useState<string | null>(null);
 
   const {
     data: session,
@@ -353,6 +368,84 @@ export function ReportPage({ user }: PageProps) {
       setStreamError(err instanceof ApiError ? err.message : "Failed to retry evaluation.");
     },
   });
+
+  const retakeMutation = useMutation({
+    mutationFn: ({
+      retakeType,
+      questionIndices,
+    }: {
+      retakeType: RetakeType;
+      questionIndices?: number[];
+    }) => {
+      if (session?.modality === "voice") {
+        unlockSharedAudioGesture();
+      }
+      return sessionsApi.retake(id!, {
+        retake_type: retakeType,
+        question_indices: questionIndices,
+      });
+    },
+    onSuccess: (created) => {
+      setRetakeError(null);
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      navigate(`/session/${created.session_id}`);
+    },
+    onError: (err) => {
+      setRetakeError(err instanceof ApiError ? err.message : "Could not create retake session.");
+    },
+  });
+
+  const saveStoryMutation = useMutation({
+    mutationFn: (turnId: string) => {
+      setSavingTurnId(turnId);
+      setStorySaveError(null);
+      return storiesApi.create({ source_turn_id: turnId });
+    },
+    onSuccess: (created, turnId) => {
+      setSavingTurnId(null);
+      setSavedStoryTurnIds((prev) => ({ ...prev, [turnId]: created.id }));
+      void queryClient.invalidateQueries({ queryKey: ["stories"] });
+    },
+    onError: (err) => {
+      setSavingTurnId(null);
+      if (err instanceof ApiError && err.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: ["stories"] });
+        return;
+      }
+      setStorySaveError(err instanceof ApiError ? err.message : "Failed to save story.");
+    },
+  });
+
+  const { data: savedStories = [] } = useQuery({
+    queryKey: ["stories", "all"],
+    queryFn: () => storiesApi.list(),
+    enabled: Boolean(session?.report),
+  });
+
+  const persistedSavedTurnIds = useMemo(() => {
+    const merged: Record<string, string> = { ...savedStoryTurnIds };
+    for (const entry of savedStories) {
+      if (entry.source_turn_id) {
+        merged[entry.source_turn_id] = entry.id;
+      }
+    }
+    return merged;
+  }, [savedStories, savedStoryTurnIds]);
+
+  useEffect(() => {
+    const evals = session?.report?.question_evaluations ?? [];
+    if (evals.length === 0) {
+      setSelectedDrillIndices([]);
+      return;
+    }
+    const candidates =
+      session?.retake_type === "micro_drill"
+        ? evals.filter((q) => q.score < 8.0)
+        : evals;
+    const sorted = [...candidates].sort((a, b) => a.score - b.score);
+    const defaultPick = sorted.slice(0, Math.min(2, sorted.length)).map((q) => q.question_index);
+    setSelectedDrillIndices(defaultPick);
+  }, [session?.id, session?.retake_type, session?.report?.question_evaluations]);
 
   const segmentsByTurn = useMemo(() => {
     const map = new Map<number, AnnotatedSegment[]>();
@@ -520,7 +613,9 @@ export function ReportPage({ user }: PageProps) {
             </div>
 
             <div className="space-y-2">
-              {PIPELINE_STEPS.map((step) => {
+              {PIPELINE_STEPS.filter(
+                (step) => step.key !== "retake_diff" || Boolean(session.parent_session_id),
+              ).map((step) => {
                 const isDone = completedSteps.includes(step.key);
                 const isCurrent = liveProgress?.step === step.key;
                 return (
@@ -550,18 +645,59 @@ export function ReportPage({ user }: PageProps) {
   }
 
   const report = session.report;
+  const isMicroDrill = session.retake_type === "micro_drill";
+  const drillAgainIndices = report.question_evaluations
+    .filter((q) => q.score < 8.0)
+    .sort((a, b) => a.score - b.score)
+    .slice(0, 2)
+    .map((q) => q.question_index);
+  const canDrillAgain = isMicroDrill && drillAgainIndices.length > 0;
+  const canCreateRetake =
+    session.attempted_core_questions >= 1 && report.question_evaluations.length > 0;
+
+  const toggleDrillIndex = (qIdx: number) => {
+    setSelectedDrillIndices((prev) => {
+      if (prev.includes(qIdx)) {
+        return prev.filter((item) => item !== qIdx);
+      }
+      if (prev.length >= 2) {
+        return [prev[1], qIdx];
+      }
+      return [...prev, qIdx];
+    });
+  };
 
   return (
     <PageShell user={user}>
       <div className="mx-auto max-w-[980px] space-y-6">
         {/* Editorial Report Header */}
-        <div className="flex flex-wrap items-end justify-between gap-6 border-b border-[var(--border-hairline)] pb-6">
-          <div className="space-y-2">
+        <div className="flex flex-wrap items-end justify-between gap-6 border-b border-[var(--border-hairline)] pb-6 md:flex-nowrap">
+          <div className="min-w-0 flex-1 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant={session.eval_mode === "coach" ? "accent" : "default"}>
                 {session.eval_mode === "coach" ? "Coach Mode" : "Exam Mode"}
               </Badge>
               <Badge>{ROUND_LABELS[session.round_type] ?? session.round_type}</Badge>
+              {session.retake_type ? (
+                <Badge variant="accent">
+                  {RETAKE_LABELS[session.retake_type] ?? session.retake_type}
+                </Badge>
+              ) : null}
+              {report.retake_comparison ? (
+                <Badge
+                  data-testid="retake-delta-pill"
+                  variant={
+                    report.retake_comparison.score_delta > 0
+                      ? "success"
+                      : report.retake_comparison.score_delta < 0
+                        ? "danger"
+                        : "default"
+                  }
+                >
+                  {report.retake_comparison.score_delta >= 0 ? "+" : ""}
+                  {report.retake_comparison.score_delta} pts vs Parent
+                </Badge>
+              ) : null}
               {session.status === "partial" ? (
                 <Badge variant="warning">Partial · Ended Early</Badge>
               ) : null}
@@ -579,20 +715,36 @@ export function ReportPage({ user }: PageProps) {
             </p>
           </div>
 
-          <div
-            data-testid="report-grade-header"
-            className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-4 text-right"
-          >
-            <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--ink-secondary)]">
-              Overall Diagnostic
+          <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-5">
+            <div
+              data-testid="report-grade-header"
+              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-4 text-right"
+            >
+              <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--ink-secondary)]">
+                Overall Diagnostic
+              </div>
+              <div className="mt-1 font-editorial text-5xl leading-none text-[var(--ink-primary)]">
+                {session.letter_grade ?? "—"}
+                <span className="mx-2 text-[var(--ink-secondary)]">·</span>
+                <span className="font-mono-tabular text-4xl">
+                  {session.overall_score ?? 0}/100
+                </span>
+              </div>
             </div>
-            <div className="mt-1 font-editorial text-5xl leading-none text-[var(--ink-primary)]">
-              {session.letter_grade ?? "—"}
-              <span className="mx-2 text-[var(--ink-secondary)]">·</span>
-              <span className="font-mono-tabular text-4xl">
-                {session.overall_score ?? 0}/100
-              </span>
-            </div>
+            {canDrillAgain ? (
+              <Button
+                data-testid="drill-again-button"
+                disabled={retakeMutation.isPending}
+                onClick={() =>
+                  retakeMutation.mutate({
+                    retakeType: "micro_drill",
+                    questionIndices: drillAgainIndices,
+                  })
+                }
+              >
+                {retakeMutation.isPending ? "Launching Drill..." : "Drill Again"}
+              </Button>
+            ) : null}
           </div>
         </div>
 
@@ -810,6 +962,207 @@ export function ReportPage({ user }: PageProps) {
                 ) : null}
               </div>
             </div>
+
+            {/* Retake Comparison Diff (when parent session exists) */}
+            {report.retake_comparison ? (
+              <Card data-testid="retake-comparison-card">
+                <CardHeader className="border-b border-[var(--border-hairline)] pb-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <CardTitle>Retake Comparison</CardTitle>
+                      <CardDescription>
+                        Comparative evaluation against your parent session.
+                      </CardDescription>
+                    </div>
+                    <Link
+                      to={`/session/${report.retake_comparison.parent_session_id}/report`}
+                      className="text-xs font-medium text-[var(--accent-primary)] hover:underline"
+                    >
+                      View Parent Report →
+                    </Link>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-4 pt-5">
+                  <p className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-3 text-sm leading-relaxed text-[var(--ink-primary)]">
+                    {report.retake_comparison.verdict}
+                  </p>
+
+                  {Object.keys(report.retake_comparison.pillar_deltas).length > 0 ? (
+                    <div className="flex flex-wrap gap-2">
+                      {Object.entries(report.retake_comparison.pillar_deltas).map(
+                        ([pillar, delta]) => (
+                          <div
+                            key={pillar}
+                            className="flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs"
+                          >
+                            <span className="text-[var(--ink-secondary)]">{pillar}</span>
+                            <span
+                              className={cn(
+                                "font-mono-tabular font-semibold",
+                                delta > 0
+                                  ? "text-[var(--signal-green)]"
+                                  : delta < 0
+                                    ? "text-[var(--signal-red)]"
+                                    : "text-[var(--ink-primary)]",
+                              )}
+                            >
+                              {delta >= 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1)}
+                            </span>
+                          </div>
+                        ),
+                      )}
+                    </div>
+                  ) : null}
+
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <div className="rounded-md border border-[#C3E3D1] bg-[var(--signal-green-bg)]/50 p-4">
+                      <div className="text-xs font-semibold text-[var(--signal-green)]">
+                        Improvements Verified
+                      </div>
+                      <ul className="mt-2 space-y-1.5 text-xs text-[var(--ink-primary)]">
+                        {report.retake_comparison.improvements_verified.map((item, idx) => (
+                          <li key={idx}>• {item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div className="rounded-md border border-[#EED9B3] bg-[var(--signal-amber-bg)]/50 p-4">
+                      <div className="text-xs font-semibold text-[var(--signal-amber)]">
+                        Remaining Gaps
+                      </div>
+                      <ul className="mt-2 space-y-1.5 text-xs text-[var(--ink-primary)]">
+                        {report.retake_comparison.remaining_gaps.map((item, idx) => (
+                          <li key={idx}>• {item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : null}
+
+            {/* 1-Click Retake & Micro-Drill Actions */}
+            {canCreateRetake ? (
+              isMicroDrill && !canDrillAgain ? (
+                <Card data-testid="micro-drill-cleared-card">
+                  <CardContent className="flex flex-wrap items-center justify-between gap-4 p-6">
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold text-[var(--signal-green)]">
+                        Micro-Drill Target Cleared (≥ 8.0/10)
+                      </div>
+                      <p className="text-xs text-[var(--ink-secondary)]">
+                        Every drilled question scored 8.0 or higher—no further re-drill needed.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Link to="/history">
+                        <Button variant="outline" size="sm">
+                          Back to Archive
+                        </Button>
+                      </Link>
+                      <Link to="/setup">
+                        <Button size="sm">New Practice Session</Button>
+                      </Link>
+                    </div>
+                  </CardContent>
+                </Card>
+              ) : (
+                <Card data-testid="retake-actions-card">
+                  <CardHeader>
+                    <CardTitle>Retake &amp; Targeted Drills</CardTitle>
+                    <CardDescription>
+                      {isMicroDrill
+                        ? "A drilled question scored under 8.0. Re-drill to lock in a stronger answer."
+                        : "Polish the exact same questions, transfer skills to fresh prompts, or drill 1–2 weak questions."}
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    {retakeError ? (
+                      <div className="rounded-md border border-[#F0C6C5] bg-[var(--signal-red-bg)] px-3.5 py-2.5 text-xs text-[var(--signal-red)]">
+                        {retakeError}
+                      </div>
+                    ) : null}
+
+                    {!isMicroDrill ? (
+                      <div className="flex flex-wrap gap-3">
+                        <Button
+                          disabled={retakeMutation.isPending}
+                          onClick={() => retakeMutation.mutate({ retakeType: "polish" })}
+                        >
+                          Polish This Round
+                        </Button>
+                        <Button
+                          variant="outline"
+                          disabled={retakeMutation.isPending}
+                          onClick={() => retakeMutation.mutate({ retakeType: "transfer" })}
+                        >
+                          Transfer Mode (Fresh Questions)
+                        </Button>
+                      </div>
+                    ) : null}
+
+                    <div className="space-y-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-semibold text-[var(--ink-primary)]">
+                            {isMicroDrill
+                              ? "Questions Under 8.0 (Select 1–2 Questions)"
+                              : "Single-Question Micro-Drill (Select 1–2 Questions)"}
+                          </div>
+                          <p className="text-[11px] text-[var(--ink-secondary)]">
+                            Seeds your drill with prior gap notes. Excluded from Exam Readiness &amp;
+                            Trends.
+                          </p>
+                        </div>
+                        <Button
+                          variant={isMicroDrill ? "primary" : "secondary"}
+                          size="sm"
+                          disabled={retakeMutation.isPending || selectedDrillIndices.length === 0}
+                          onClick={() =>
+                            retakeMutation.mutate({
+                              retakeType: "micro_drill",
+                              questionIndices: selectedDrillIndices,
+                            })
+                          }
+                        >
+                          {isMicroDrill ? "Drill Again" : "Start Micro-Drill"}
+                        </Button>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {(isMicroDrill
+                          ? report.question_evaluations.filter((q) => q.score < 8.0)
+                          : report.question_evaluations
+                        ).map((q) => {
+                          const checked = selectedDrillIndices.includes(q.question_index);
+                          return (
+                            <label
+                              key={q.question_index}
+                              className="flex cursor-pointer items-center justify-between gap-3 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs"
+                            >
+                              <span className="flex items-center gap-2.5">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleDrillIndex(q.question_index)}
+                                  className="h-4 w-4 accent-[var(--accent-primary)] cursor-pointer"
+                                />
+                                <span className="font-mono-tabular font-semibold text-[var(--ink-secondary)]">
+                                  Q{q.question_index + 1}
+                                </span>
+                                <span className="text-[var(--ink-primary)]">{q.question_text}</span>
+                              </span>
+                              <span className="shrink-0 font-mono-tabular font-semibold text-[var(--ink-primary)]">
+                                {q.score.toFixed(1)}/10
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              )
+            ) : null}
           </div>
         ) : activeTab === "transcript" ? (
           <div className="space-y-6">
@@ -847,6 +1200,11 @@ export function ReportPage({ user }: PageProps) {
                 </div>
               </CardHeader>
               <CardContent className="space-y-4">
+                {storySaveError ? (
+                  <div className="rounded-md border border-[#F0C6C5] bg-[var(--signal-red-bg)] px-4 py-2.5 text-xs text-[var(--signal-red)]">
+                    {storySaveError}
+                  </div>
+                ) : null}
                 {activeSegmentNote?.tooltip_note ? (
                   <div className="flex items-start justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-3 text-xs">
                     <div>
@@ -911,10 +1269,31 @@ export function ReportPage({ user }: PageProps) {
                                   nonce: Date.now(),
                                 })
                               }
-                              className="ml-auto font-mono-tabular text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                              className="font-mono-tabular text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
                             >
                               Play Turn Audio
                             </button>
+                          ) : null}
+                          {!isInterviewer && turn.transcript.trim().length > 0 ? (
+                            persistedSavedTurnIds[turn.id] ? (
+                              <Link
+                                to="/stories"
+                                className="ml-auto text-[11px] font-medium text-[var(--signal-green)] hover:underline"
+                              >
+                                Saved to Story Bank →
+                              </Link>
+                            ) : (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={savingTurnId === turn.id}
+                                onClick={() => saveStoryMutation.mutate(turn.id)}
+                                className="ml-auto h-7 px-2.5 text-[11px]"
+                              >
+                                {savingTurnId === turn.id ? "Saving Story..." : "Save to Story Bank"}
+                              </Button>
+                            )
                           ) : null}
                         </div>
 

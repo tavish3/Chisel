@@ -86,4 +86,5 @@ class LiveInterviewState(TypedDict):
     custom_description: NotRequired[str | None]
     retake_type: NotRequired[str | None]
     parent_question_plan: NotRequired[list[dict] | None]
+    parent_attempted_core_questions: NotRequired[int | None]
     micro_drill_notes: NotRequired[list[dict] | None]

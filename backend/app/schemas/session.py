@@ -151,6 +151,11 @@ class SessionCreatedResponse(BaseModel):
     status: str
 
 
+class RetakeCreateRequest(BaseModel):
+    retake_type: Literal["polish", "transfer", "micro_drill"]
+    question_indices: list[int] | None = None
+
+
 class SessionSummaryResponse(BaseModel):
     id: uuid.UUID
     parent_session_id: uuid.UUID | None = None

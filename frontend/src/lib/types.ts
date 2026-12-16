@@ -400,3 +400,85 @@ export interface SseDoneEvent {
   current_question_index: number;
   difficulty_level: number;
 }
+
+export type RetakeType = "polish" | "transfer" | "micro_drill";
+export type TrendDirection = "insufficient_data" | "improving" | "stable" | "declining";
+
+export interface RetakeCreatePayload {
+  retake_type: RetakeType;
+  question_indices?: number[];
+}
+
+export interface SessionListParams {
+  role?: string;
+  round_type?: RoundType | "";
+  modality?: Modality | "";
+  eval_mode?: EvalMode | "";
+  status?: SessionStatus | "";
+  date_from?: string;
+  date_to?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface TrendPoint {
+  date: string;
+  session_id: string;
+  round_type: RoundType;
+  overall_score: number;
+  pillar_scores: Record<string, number> | null;
+  wpm: number | null;
+  fillers_per_min: number | null;
+}
+
+export interface TrendsResponse {
+  points: TrendPoint[];
+}
+
+export interface ReadinessResponse {
+  readiness_score: number | null;
+  exam_session_count: number;
+  trend_direction: TrendDirection;
+}
+
+export interface ChecklistItem {
+  id: string;
+  source_session_id: string | null;
+  target_role: string;
+  topic: string;
+  action_item: string;
+  is_completed: boolean;
+  created_at: string;
+}
+
+export interface StoryBankEntry {
+  id: string;
+  source_turn_id: string | null;
+  title: string;
+  situation: string;
+  task: string;
+  action: string;
+  result: string;
+  tags: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoryCreatePayload {
+  source_turn_id?: string;
+  title?: string;
+  situation?: string;
+  task?: string;
+  action?: string;
+  result?: string;
+  tags?: string[];
+}
+
+export interface StoryUpdatePayload {
+  title?: string;
+  situation?: string;
+  task?: string;
+  action?: string;
+  result?: string;
+  tags?: string[];
+}

@@ -1,13 +1,19 @@
 import type {
+  ChecklistItem,
+  EvalMode,
   HealthResponse,
   LoginRequest,
   PresetsResponse,
+  ReadinessResponse,
   RegisterRequest,
   ResumeItem,
   ResumeSessionResponse,
+  RetakeCreatePayload,
+  RoundType,
   SessionCreatedResponse,
   SessionCreatePayload,
   SessionDetailResponse,
+  SessionListParams,
   SessionListResponse,
   SseCoachFeedbackEvent,
   SseDoneEvent,
@@ -16,6 +22,10 @@ import type {
   SseTranscriptEvent,
   SseTtsAudioEvent,
   SseTtsFallbackEvent,
+  StoryBankEntry,
+  StoryCreatePayload,
+  StoryUpdatePayload,
+  TrendsResponse,
   User,
 } from "./types";
 
@@ -230,15 +240,27 @@ export const resumesApi = {
 export const sessionsApi = {
   create: (payload: SessionCreatePayload) =>
     apiFetch<SessionCreatedResponse>("/api/sessions", { method: "POST", body: payload }),
-  list: (params?: { status?: string; page?: number; limit?: number }) => {
+  list: (params?: SessionListParams) => {
     const search = new URLSearchParams();
+    if (params?.role) search.set("role", params.role);
+    if (params?.round_type) search.set("round_type", params.round_type);
+    if (params?.modality) search.set("modality", params.modality);
+    if (params?.eval_mode) search.set("eval_mode", params.eval_mode);
     if (params?.status) search.set("status", params.status);
+    if (params?.date_from) search.set("date_from", params.date_from);
+    if (params?.date_to) search.set("date_to", params.date_to);
     if (params?.page) search.set("page", String(params.page));
     if (params?.limit) search.set("limit", String(params.limit));
     const qs = search.toString();
     return apiFetch<SessionListResponse>(`/api/sessions${qs ? `?${qs}` : ""}`);
   },
   get: (id: string) => apiFetch<SessionDetailResponse>(`/api/sessions/${id}`),
+  retake: (id: string, payload: RetakeCreatePayload) =>
+    apiFetch<SessionCreatedResponse>(`/api/sessions/${id}/retake`, {
+      method: "POST",
+      body: payload,
+    }),
+  remove: (id: string) => apiFetch<void>(`/api/sessions/${id}`, { method: "DELETE" }),
   pause: (id: string) =>
     apiFetch<{ status: string }>(`/api/sessions/${id}/pause`, { method: "POST" }),
   resume: (id: string) =>
@@ -254,3 +276,72 @@ export const sessionsApi = {
     signal?: AbortSignal,
   ) => streamPostSse(`/api/sessions/${id}/turn`, formData, handlers, signal),
 };
+
+export const analyticsApi = {
+  trends: (params: { eval_mode: EvalMode; role?: string; round_type?: RoundType | "" }) => {
+    const search = new URLSearchParams();
+    search.set("eval_mode", params.eval_mode);
+    if (params.role) search.set("role", params.role);
+    if (params.round_type) search.set("round_type", params.round_type);
+    return apiFetch<TrendsResponse>(`/api/analytics/trends?${search.toString()}`);
+  },
+  readiness: (params?: { role?: string }) => {
+    const search = new URLSearchParams();
+    if (params?.role) search.set("role", params.role);
+    const qs = search.toString();
+    return apiFetch<ReadinessResponse>(`/api/analytics/readiness${qs ? `?${qs}` : ""}`);
+  },
+};
+
+export const checklistApi = {
+  list: (params?: { role?: string }) => {
+    const search = new URLSearchParams();
+    if (params?.role) search.set("role", params.role);
+    const qs = search.toString();
+    return apiFetch<ChecklistItem[]>(`/api/checklist${qs ? `?${qs}` : ""}`);
+  },
+  update: (id: string, is_completed: boolean) =>
+    apiFetch<ChecklistItem>(`/api/checklist/${id}`, {
+      method: "PATCH",
+      body: { is_completed },
+    }),
+  remove: (id: string) => apiFetch<void>(`/api/checklist/${id}`, { method: "DELETE" }),
+};
+
+export const storiesApi = {
+  list: (params?: { tag?: string }) => {
+    const search = new URLSearchParams();
+    if (params?.tag) search.set("tag", params.tag);
+    const qs = search.toString();
+    return apiFetch<StoryBankEntry[]>(`/api/stories${qs ? `?${qs}` : ""}`);
+  },
+  create: (payload: StoryCreatePayload) =>
+    apiFetch<StoryBankEntry>("/api/stories", { method: "POST", body: payload }),
+  update: (id: string, payload: StoryUpdatePayload) =>
+    apiFetch<StoryBankEntry>(`/api/stories/${id}`, { method: "PATCH", body: payload }),
+  remove: (id: string) => apiFetch<void>(`/api/stories/${id}`, { method: "DELETE" }),
+};
+
+function roleDisplayScore(role: string): number {
+  const words = role.split(/\s+/).filter(Boolean);
+  let score = 0;
+  for (const w of words) {
+    if (w.length > 1 && w === w.toUpperCase() && /[A-Z]/.test(w)) score += 2;
+    else if (w === w.toLowerCase() && /[a-z]/.test(w)) score += 1;
+  }
+  return score;
+}
+
+export function dedupeRoleOptions(roles: Array<string | null | undefined>): string[] {
+  const byLower = new Map<string, string>();
+  for (const raw of roles) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    const existing = byLower.get(key);
+    if (!existing || roleDisplayScore(trimmed) < roleDisplayScore(existing)) {
+      byLower.set(key, trimmed);
+    }
+  }
+  return Array.from(byLower.values()).sort((a, b) => a.localeCompare(b));
+}

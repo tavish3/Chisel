@@ -7,6 +7,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from app.core.sse import evaluation_bus
 from app.core.storage import storage_provider
@@ -19,6 +20,8 @@ from app.schemas.report import (
     PillarScore,
     QuestionEvaluation,
     RedFlagsResult,
+    RetakeComparison,
+    RetakeComparisonLLMOutput,
     RubricGradingResult,
     SynthesisResult,
     TranscriptAnnotationsResult,
@@ -729,29 +732,106 @@ async def red_flag_detector(state: PostInterviewState) -> dict[str, Any]:
     return {"red_flags": verified_flags}
 
 
+async def _build_retake_comparison(
+    state: PostInterviewState,
+    overall_score: int,
+    rubric_scores: list[dict[str, Any]],
+    question_evaluations: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Compute deterministic deltas and LLM comparative verdict against parent session."""
+    parent_id_str = state.get("parent_session_id")
+    if not parent_id_str:
+        return None
+
+    parent_uuid = uuid.UUID(parent_id_str)
+    async with async_session_maker() as db:
+        parent_sess = (
+            await db.execute(
+                select(InterviewSession)
+                .where(InterviewSession.id == parent_uuid)
+                .options(selectinload(InterviewSession.report))
+            )
+        ).scalar_one_or_none()
+
+    if parent_sess is None or parent_sess.report is None:
+        return None
+
+    parent_report = parent_sess.report
+    parent_overall = (
+        int(parent_sess.overall_score)
+        if parent_sess.overall_score is not None
+        else compute_overall_score(parent_report.rubric_scores or [])
+    )
+    score_delta = int(overall_score) - parent_overall
+
+    parent_pillar_map = {
+        str(p["pillar"]).strip().lower(): float(p["score"])
+        for p in (parent_report.rubric_scores or [])
+        if isinstance(p, dict) and "pillar" in p and "score" in p
+    }
+    pillar_deltas: dict[str, float] = {}
+    for ps in rubric_scores:
+        pillar_name = str(ps["pillar"])
+        parent_val = parent_pillar_map.get(pillar_name.strip().lower(), 0.0)
+        pillar_deltas[pillar_name] = round(float(ps["score"]) - parent_val, 1)
+
+    retake_type = state.get("retake_type") or "polish"
+    if retake_type not in ("polish", "transfer", "micro_drill"):
+        retake_type = "polish"
+
+    system_prompt = (
+        "You are a comparative interview judge comparing a retake against its parent session.\n"
+        f"Retake Type: {retake_type} | Target Role: {state['target_role']} | "
+        f"Round Type: {state['round_type']}\n"
+        f"Parent Score: {parent_overall}/100 | Current Score: {overall_score}/100 | "
+        f"Score Delta: {score_delta:+d}\n"
+        "Rules:\n"
+        "1. In improvements_verified, list 1-4 concrete improvements demonstrated in this retake "
+        "compared to the parent (e.g., stronger metrics, resolved gaps, cleaner pacing).\n"
+        "2. In remaining_gaps, list 1-3 concrete gaps that still need work.\n"
+        "3. In verdict, provide a sharp 2-3 sentence editorial comparison summary."
+    )
+    user_content = (
+        f"Pillar Deltas: {pillar_deltas}\n\n"
+        f"Parent Rubric Scores:\n{parent_report.rubric_scores}\n\n"
+        f"Current Rubric Scores:\n{rubric_scores}\n\n"
+        f"Parent Question Evaluations:\n{parent_report.question_evaluations}\n\n"
+        f"Current Question Evaluations:\n{question_evaluations}\n\n"
+        f"Parent Voice Delivery:\n{parent_report.voice_delivery_metrics}\n\n"
+        f"Current Voice Delivery:\n{state.get('voice_delivery_metrics')}"
+    )
+
+    llm_diff: RetakeComparisonLLMOutput = await ainvoke_with_retry_and_fallback(
+        MODEL_HYDROGEN,
+        [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        structured_schema=RetakeComparisonLLMOutput,
+        thinking_level="high",
+        use_semaphore=True,
+    )
+
+    verified = [s.strip() for s in llm_diff.improvements_verified if s and s.strip()]
+    gaps = [s.strip() for s in llm_diff.remaining_gaps if s and s.strip()]
+    verdict = llm_diff.verdict.strip() or (
+        f"Score changed by {score_delta:+d} points compared to the parent session."
+    )
+
+    return RetakeComparison(
+        parent_session_id=str(parent_sess.id),
+        retake_type=retake_type,  # type: ignore[arg-type]
+        score_delta=score_delta,
+        pillar_deltas=pillar_deltas,
+        improvements_verified=verified,
+        remaining_gaps=gaps,
+        verdict=verdict,
+    ).model_dump()
+
+
 async def retake_diff_and_synthesize(state: PostInterviewState) -> dict[str, Any]:
     """Merge specialist outputs, snap core quotes, synthesize areas + checklist, and persist."""
     session_id_str = state["session_id"]
     session_uuid = uuid.UUID(session_id_str)
     user_uuid = uuid.UUID(state["user_id"])
     turns = state.get("turns") or []
-
-    retake_comparison: dict[str, Any] | None = None
-    if state.get("parent_session_id"):
-        evaluation_bus.publish_progress(
-            session_id_str,
-            "retake_diff",
-            "Comparing performance against parent session...",
-            target_percent=84,
-        )
-        # RetakeComparison LLM diffing is wired in Phase 5.
-
-    evaluation_bus.publish_progress(
-        session_id_str,
-        "synthesizing",
-        "Synthesizing report and study checklist...",
-        target_percent=92,
-    )
 
     rubric_scores = state.get("rubric_scores") or []
     overall_score = compute_overall_score(rubric_scores)
@@ -789,6 +869,28 @@ async def retake_diff_and_synthesize(state: PostInterviewState) -> dict[str, Any
             own_voice_rewrite=rewrite,
         )
         question_evaluations.append(q_eval.model_dump())
+
+    retake_comparison: dict[str, Any] | None = None
+    if state.get("parent_session_id"):
+        evaluation_bus.publish_progress(
+            session_id_str,
+            "retake_diff",
+            "Comparing performance against parent session...",
+            target_percent=84,
+        )
+        retake_comparison = await _build_retake_comparison(
+            state,
+            overall_score,
+            rubric_scores,
+            question_evaluations,
+        )
+
+    evaluation_bus.publish_progress(
+        session_id_str,
+        "synthesizing",
+        "Synthesizing report and study checklist...",
+        target_percent=92,
+    )
 
     async with async_session_maker() as db:
         existing_items_rows = (

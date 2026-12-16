@@ -80,6 +80,14 @@ class RetakeComparison(BaseModel):
     verdict: str
 
 
+class RetakeComparisonLLMOutput(BaseModel):
+    """Flat structured output for comparative retake judging."""
+
+    improvements_verified: list[str]
+    remaining_gaps: list[str]
+    verdict: str
+
+
 class ClosingQuestionsGrade(BaseModel):
     score: float = Field(ge=0.0, le=10.0)
     feedback: str
