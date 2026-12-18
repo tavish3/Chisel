@@ -1,7 +1,5 @@
 import CodeMirror from "@uiw/react-codemirror";
 
-import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
 import { cn } from "../ui/utils";
 
 interface ShareableScratchpadProps {
@@ -9,7 +7,6 @@ interface ShareableScratchpadProps {
   onChange: (nextValue: string) => void;
   shared: boolean;
   onToggleShared: (nextShared: boolean) => void;
-  onClose: () => void;
 }
 
 export function ShareableScratchpad({
@@ -17,7 +14,6 @@ export function ShareableScratchpad({
   onChange,
   shared,
   onToggleShared,
-  onClose,
 }: ShareableScratchpadProps) {
   return (
     <aside
@@ -25,12 +21,7 @@ export function ShareableScratchpad({
       className="flex h-full flex-col overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold text-[var(--ink-primary)]">Scratchpad</span>
-          <Badge variant={shared ? "accent" : "default"}>
-            {shared ? "Shared with interviewer" : "Private notes"}
-          </Badge>
-        </div>
+        <span className="text-sm font-semibold text-[var(--ink-primary)]">Scratchpad</span>
 
         <div className="flex items-center gap-3">
           <button
@@ -59,9 +50,6 @@ export function ShareableScratchpad({
               />
             </span>
           </button>
-          <Button variant="ghost" size="sm" onClick={onClose}>
-            Hide
-          </Button>
         </div>
       </div>
 

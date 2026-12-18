@@ -188,11 +188,13 @@ export function InterviewRoomPage({ user }: PageProps) {
     const current = useInterviewStore.getState();
     if (current.session?.status !== "in_progress") return;
 
-    current.finishAiSpeaking();
-    if (vad) {
-      recorderRef.current.start(vad.stream);
-      await vad.setMuted(false);
+    if (!vad) {
+      useInterviewStore.getState().finishVoiceSession();
+      return;
     }
+    current.finishAiSpeaking();
+    recorderRef.current.start(vad.stream);
+    await vad.setMuted(false);
   }, [ensureVadReady]);
 
   const playInterviewerTts = useCallback(
@@ -409,8 +411,10 @@ export function InterviewRoomPage({ user }: PageProps) {
       setConfirmEndEarly(false);
 
       const timedOut = Boolean(options.timedOut);
+      const { scratchpadShared: liveShared, scratchpadText: liveScratchpad } =
+        useInterviewStore.getState();
       const sharedSnapshot =
-        scratchpadShared && scratchpadText.trim() ? scratchpadText : null;
+        liveShared && liveScratchpad.trim() ? liveScratchpad : null;
 
       const formData = new FormData();
       formData.append("action_type", actionType);
@@ -511,13 +515,14 @@ export function InterviewRoomPage({ user }: PageProps) {
         }
       } catch (err) {
         if (mountedRef.current) {
-          setError(err instanceof ApiError ? err.message : "Failed to submit voice turn.");
+          const errMsg = err instanceof ApiError ? err.message : "Failed to submit voice turn.";
           try {
             const synced = await sessionsApi.get(id);
             initFromSession(synced);
           } catch {
             // Keep view if sync fetch fails
           }
+          setError(errMsg);
           if (!ended && useInterviewStore.getState().session?.status === "in_progress") {
             void startListeningTurn();
           }
@@ -534,8 +539,6 @@ export function InterviewRoomPage({ user }: PageProps) {
       session,
       phase,
       currentQuestionIndex,
-      scratchpadShared,
-      scratchpadText,
       appendTurn,
       setCoachFeedback,
       setProgress,
@@ -560,14 +563,24 @@ export function InterviewRoomPage({ user }: PageProps) {
 
     void (async () => {
       await vadRef.current?.setMuted(true);
+      const hadRecorder = recorderRef.current.isActive();
       const clip = await recorderRef.current.stopAndCollect();
+      const st = useInterviewStore.getState();
+      const hasSharedScratchpad = st.scratchpadShared && Boolean(st.scratchpadText.trim());
+      if (!timedOut && hadRecorder && (!clip || clip.blob.size === 0) && !hasSharedScratchpad) {
+        setError(
+          "No speech was detected in your recording. Please speak your answer (or share your scratchpad) before clicking Done Speaking.",
+        );
+        void startListeningTurn();
+        return;
+      }
       await submitVoiceTurnStream("answer", {
         timedOut,
         audioBlob: clip?.blob ?? null,
         filename: clip?.filename,
       });
     })();
-  }, [pendingVoiceSubmit, clearPendingVoiceSubmit, submitVoiceTurnStream]);
+  }, [pendingVoiceSubmit, clearPendingVoiceSubmit, submitVoiceTurnStream, setError, startListeningTurn]);
 
   const handleVoiceAction = async (actionType: "hint" | "rephrase" | "end_early") => {
     if (!session || isStreaming || isStarting) return;
@@ -591,7 +604,9 @@ export function InterviewRoomPage({ user }: PageProps) {
     if (!id || !session || isStreaming || isStarting) return;
     const textValue = (textOverride ?? draft).trim();
 
-    if (actionType === "answer" && !textValue && !(scratchpadShared && scratchpadText.trim())) {
+    const { scratchpadShared: liveShared, scratchpadText: liveScratchpad } =
+      useInterviewStore.getState();
+    if (actionType === "answer" && !textValue && !(liveShared && liveScratchpad.trim())) {
       return;
     }
 
@@ -600,7 +615,7 @@ export function InterviewRoomPage({ user }: PageProps) {
     setConfirmEndEarly(false);
 
     const sharedSnapshot =
-      scratchpadShared && scratchpadText.trim() ? scratchpadText : null;
+      liveShared && liveScratchpad.trim() ? liveScratchpad : null;
 
     if (actionType === "answer") {
       const localIdx = nextLocalTurnIndexRef.current;
@@ -687,7 +702,7 @@ export function InterviewRoomPage({ user }: PageProps) {
         }
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to submit turn.");
+      const errMsg = err instanceof ApiError ? err.message : "Failed to submit turn.";
       if (actionType === "answer" && textValue) {
         setDraft((prev) => prev || textValue);
       }
@@ -697,6 +712,7 @@ export function InterviewRoomPage({ user }: PageProps) {
       } catch {
         // Keep current view if sync fetch also fails
       }
+      setError(errMsg);
     } finally {
       setStreaming(false);
     }
@@ -1239,7 +1255,6 @@ export function InterviewRoomPage({ user }: PageProps) {
                 onChange={setScratchpadText}
                 shared={scratchpadShared}
                 onToggleShared={setScratchpadShared}
-                onClose={() => setScratchpadOpen(false)}
               />
             </div>
           ) : null}

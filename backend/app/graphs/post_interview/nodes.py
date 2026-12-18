@@ -33,6 +33,7 @@ from app.services.delivery_metrics import (
 from app.services.gemini_client import (
     UNTRUSTED_XML_BOUNDARY,
     ainvoke_with_retry,
+    strip_prompt_xml_tags,
 )
 from app.services.presets import PERSONA_BY_ID, ROUND_CONFIGS
 from app.services.stt_service import transcribe_verbatim_with_timestamps
@@ -883,17 +884,21 @@ async def retake_diff_and_synthesize(state: PostInterviewState) -> dict[str, Any
 
         q_eval = QuestionEvaluation(
             question_index=q_idx,
-            question_text=str(qg.get("question_text") or ""),
+            question_text=strip_prompt_xml_tags(str(qg.get("question_text") or "")),
             score=float(qg.get("score") or 0.0),
             evidence_quote=snapped_quote,
-            whats_good=str(qg.get("whats_good") or ""),
-            whats_missing=str(qg.get("whats_missing") or ""),
-            how_to_improve=str(qg.get("how_to_improve") or ""),
+            whats_good=strip_prompt_xml_tags(str(qg.get("whats_good") or "")),
+            whats_missing=strip_prompt_xml_tags(str(qg.get("whats_missing") or "")),
+            how_to_improve=strip_prompt_xml_tags(str(qg.get("how_to_improve") or "")),
             confidence=qg.get("confidence") or "medium",
-            confidence_reason=str(qg.get("confidence_reason") or ""),
+            confidence_reason=strip_prompt_xml_tags(str(qg.get("confidence_reason") or "")),
             timed_out=bool(qg.get("timed_out", False)),
-            timeout_diagnosis=qg.get("timeout_diagnosis"),
-            own_voice_rewrite=rewrite,
+            timeout_diagnosis=(
+                strip_prompt_xml_tags(str(qg["timeout_diagnosis"]))
+                if qg.get("timeout_diagnosis")
+                else None
+            ),
+            own_voice_rewrite=strip_prompt_xml_tags(rewrite),
         )
         question_evaluations.append(q_eval.model_dump())
 
@@ -958,14 +963,21 @@ async def retake_diff_and_synthesize(state: PostInterviewState) -> dict[str, Any
             structured_schema=SynthesisResult,
         )
 
-        areas_dicts = [area.model_dump() for area in synthesis.areas_of_improvement]
+        areas_dicts = [
+            {
+                **area.model_dump(),
+                "area": strip_prompt_xml_tags(area.area),
+                "actionable_tip": strip_prompt_xml_tags(area.actionable_tip),
+            }
+            for area in synthesis.areas_of_improvement
+        ]
         seen_keys = {
             (item.topic.strip().lower(), item.action_item.strip().lower())
             for item in existing_items_rows
         }
         for suggestion in synthesis.new_checklist_items:
-            topic_clean = suggestion.topic.strip()
-            action_clean = suggestion.action_item.strip()
+            topic_clean = strip_prompt_xml_tags(suggestion.topic)
+            action_clean = strip_prompt_xml_tags(suggestion.action_item)
             if not topic_clean or not action_clean:
                 continue
             dedup_key = (topic_clean.lower(), action_clean.lower())

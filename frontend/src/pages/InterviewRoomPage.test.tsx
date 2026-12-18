@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { sessionsApi } from "../lib/api";
+import { ApiError, sessionsApi } from "../lib/api";
 import * as vadModule from "../lib/audio/vadController";
 import type { SessionDetailResponse, User } from "../lib/types";
 import { useInterviewStore } from "../stores/interviewStore";
@@ -394,5 +394,98 @@ describe("InterviewRoomPage completion UX", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Grade & View Report/i }));
     expect(await screen.findByTestId("report-destination")).toBeTruthy();
+  });
+
+  it("preserves error alert and re-arms Voice listening when Done Speaking receives silent 422 error", async () => {
+    const setMuted = vi.fn().mockResolvedValue(undefined);
+    const destroy = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(vadModule, "createVadController").mockResolvedValue({
+      stream: {} as MediaStream,
+      setMuted,
+      destroy,
+    });
+
+    const initialVoice = makeInProgressSession({ modality: "voice" });
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(initialVoice);
+    vi.spyOn(sessionsApi, "turnStream").mockRejectedValueOnce(
+      new ApiError(
+        422,
+        "No speech was detected in your recording. Please speak your answer before clicking Done Speaking.",
+      ),
+    );
+
+    renderRoom();
+
+    const doneSpeakingBtn = await screen.findByRole("button", { name: /^Done Speaking$/i });
+    await waitFor(() => expect((doneSpeakingBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(doneSpeakingBtn);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("No speech was detected in your recording.");
+    await waitFor(() => expect((doneSpeakingBtn as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("keeps Done Speaking disabled when microphone permission is unavailable", async () => {
+    vi.spyOn(vadModule, "createVadController").mockRejectedValue(
+      new vadModule.MicPermissionDeniedError("Microphone access was blocked."),
+    );
+
+    const initialVoice = makeInProgressSession({ modality: "voice" });
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(initialVoice);
+
+    renderRoom();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Microphone access was blocked.");
+    const doneSpeakingBtn = screen.getByRole("button", { name: /^Done Speaking$/i });
+    expect((doneSpeakingBtn as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("removes internal Hide button from ShareableScratchpad and submits shared scratchpad_snapshot", async () => {
+    const initial = makeInProgressSession();
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(initial);
+    let capturedForm: FormData | null = null;
+    vi.spyOn(sessionsApi, "turnStream").mockImplementation(async (_sid, formData, handlers) => {
+      capturedForm = formData;
+      handlers.onInterviewerText?.({
+        turn_index: 3,
+        text: "Nice schema! Why index user_id?",
+        phase: "core",
+        question_index: 0,
+        is_probe: true,
+      });
+      handlers.onDone?.({
+        current_phase: "core",
+        current_question_index: 0,
+        difficulty_level: 3,
+      });
+    });
+
+    renderRoom();
+
+    const openScratchpadBtn = await screen.findByRole("button", { name: /^Scratchpad$/i });
+    fireEvent.click(openScratchpadBtn);
+
+    expect(screen.getByRole("button", { name: /^Hide Scratchpad$/i })).toBeTruthy();
+    const aside = screen.getByLabelText("Interview Scratchpad");
+    expect(within(aside).queryByRole("button", { name: /^Hide$/i })).toBeNull();
+
+    expect(within(aside).queryByText(/Private notes|Shared with interviewer/i)).toBeNull();
+    const shareToggle = within(aside).getByRole("switch", { name: /Share with Interviewer/i });
+    expect(shareToggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(shareToggle);
+    expect(shareToggle.getAttribute("aria-checked")).toBe("true");
+
+    useInterviewStore.getState().setScratchpadText("CREATE INDEX idx_users ON events(user_id);");
+
+    const sendBtn = screen.getByRole("button", { name: /^Send Answer$/i });
+    await waitFor(() => expect((sendBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(sendBtn);
+
+    await waitFor(() => expect(capturedForm).not.toBeNull());
+    expect(capturedForm!.get("action_type")).toBe("answer");
+    expect(capturedForm!.get("scratchpad_snapshot")).toBe(
+      "CREATE INDEX idx_users ON events(user_id);",
+    );
   });
 });

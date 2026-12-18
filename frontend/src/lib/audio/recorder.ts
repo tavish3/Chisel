@@ -91,6 +91,10 @@ export class TurnAudioRecorder {
     this.recorder.start();
   }
 
+  isActive(): boolean {
+    return this.recorder !== null && this.recorder.state === "recording";
+  }
+
   async stopAndCollect(): Promise<RecordedAudioClip | null> {
     if (!this.recorder) {
       return null;
@@ -102,7 +106,26 @@ export class TurnAudioRecorder {
     }
     return new Promise<RecordedAudioClip | null>((resolve) => {
       this.stopResolver = resolve;
-      rec.stop();
+      rec.onerror = () => {
+        if (this.stopResolver) {
+          const finish = this.stopResolver;
+          this.stopResolver = null;
+          this.chunks = [];
+          this.recorder = null;
+          finish(null);
+        }
+      };
+      try {
+        rec.stop();
+      } catch {
+        if (this.stopResolver) {
+          const finish = this.stopResolver;
+          this.stopResolver = null;
+          this.chunks = [];
+          this.recorder = null;
+          finish(null);
+        }
+      }
     });
   }
 

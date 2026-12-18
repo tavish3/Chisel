@@ -15,6 +15,7 @@ from app.services.gemini_client import (
     UNTRUSTED_XML_BOUNDARY,
     FlashLiteThinkingLevel,
     ainvoke_with_retry,
+    strip_prompt_xml_tags,
 )
 from app.services.presets import LENGTH_PRESETS, PERSONA_BY_ID, ROUND_CONFIGS
 
@@ -29,8 +30,9 @@ _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 
 def _sanitize_tts_text(text: str) -> str:
-    """Strip markdown backticks, code fences, and bold markers before spoken TTS delivery."""
-    cleaned = _CODE_FENCE_RE.sub("", text or "")
+    """Strip prompt XML tags, markdown syntax, and bold markers before TTS or UI display."""
+    cleaned = strip_prompt_xml_tags(text or "")
+    cleaned = _CODE_FENCE_RE.sub("", cleaned)
     cleaned = cleaned.replace("`", "")
     cleaned = _BOLD_ASTERISK_RE.sub(r"\1", cleaned)
     cleaned = _BOLD_UNDER_RE.sub(r"\1", cleaned)
@@ -39,6 +41,14 @@ def _sanitize_tts_text(text: str) -> str:
     cleaned = _BULLET_PREFIX_RE.sub("", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
     return cleaned.strip()
+
+
+def _sanitize_coach_feedback(feedback: Any) -> str | None:
+    """Strip leaked prompt XML wrapper tags from Coach Mode feedback notes."""
+    if not feedback:
+        return None
+    cleaned = strip_prompt_xml_tags(str(feedback))
+    return cleaned or None
 
 _TTS_HYGIENE_RULE = (
     "Never emit raw file paths, URLs, markdown syntax, bullet points, or code blocks/syntax "
@@ -131,10 +141,14 @@ def _format_recent_history(messages: list[dict], limit: int = 8) -> str:
         if msg.get("role") == "interviewer":
             lines.append(f"[Interviewer | {msg.get('phase')}/{action}]: {content}")
         else:
-            lines.append(
+            line = (
                 f"[Candidate | {msg.get('phase')}/{action}]: "
                 f"<candidate_answer>{content}</candidate_answer>"
             )
+            scratch = str(msg.get("scratchpad_snapshot") or "").strip()
+            if scratch:
+                line += f"\n[Shared Scratchpad]:\n<scratchpad>{scratch[:1500]}</scratchpad>"
+            lines.append(line)
     return "\n".join(lines)
 
 
@@ -407,6 +421,8 @@ async def _generate_hint(
         "revealing the full answer.\n"
         f"Role: {state.get('target_role') or 'Candidate'} | Round: {state['round_type']} | "
         f"Phase: {state['phase']}\n"
+        "If a <scratchpad> block is provided, review the candidate's code, SQL, "
+        "or notes inside it when crafting your nudge.\n"
         f"{_TTS_HYGIENE_RULE}\n"
         f"{UNTRUSTED_XML_BOUNDARY}"
     )
@@ -514,9 +530,16 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
                 if is_final_closing
                 else "Answer thoughtfully in-character and invite at most one final question."
             )
-            + f"\n{_TTS_HYGIENE_RULE}\n{UNTRUSTED_XML_BOUNDARY}"
+            + (
+                "If a <scratchpad> block is provided, consider its notes alongside "
+                "the candidate's message.\n"
+                f"{_TTS_HYGIENE_RULE}\n{UNTRUSTED_XML_BOUNDARY}"
+            )
         )
-        user_msg = f"<candidate_answer>\n{candidate_text}\n</candidate_answer>"
+        closing_body = candidate_text or (
+            "[See shared scratchpad below]" if scratchpad_snapshot else ""
+        )
+        user_msg = f"<candidate_answer>\n{closing_body}\n</candidate_answer>"
         if scratchpad_snapshot:
             user_msg += (
                 f"\n\nShared Scratchpad:\n"
@@ -533,7 +556,11 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
             _sanitize_tts_text(decision_dict.get("interviewer_reply") or "")
             or "Thank you for your time today — best of luck with your next steps!"
         )
-        coach_fb = decision_dict.get("coach_feedback") if eval_mode == "coach" else None
+        coach_fb = (
+            _sanitize_coach_feedback(decision_dict.get("coach_feedback"))
+            if eval_mode == "coach"
+            else None
+        )
 
         messages.append(
             {
@@ -647,11 +674,17 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
         "  When advancing to the upcoming core question (should_probe=false), weave a "
         "brief natural transition into that exact upcoming question (or closing invitation "
         "if none remain).\n"
+        "  When a <scratchpad> block is present, inspect and evaluate its code, SQL, diagrams, "
+        "or outline directly alongside <candidate_answer> as part of the response.\n"
         f"{_TTS_HYGIENE_RULE}\n"
         f"{UNTRUSTED_XML_BOUNDARY}"
     )
 
-    cand_body = candidate_text or ("[Timed out]" if timed_out else "")
+    cand_body = candidate_text or (
+        "[Timed out]"
+        if timed_out
+        else ("[See shared scratchpad below]" if scratchpad_snapshot else "")
+    )
     user_parts = [
         f"Recent conversation:\n{_format_recent_history(messages, 6)}",
         f"<candidate_answer>\n{cand_body}\n</candidate_answer>",
@@ -695,7 +728,11 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
     if turn_class in ("closing_question", "closing_done"):
         turn_class = "answer"
 
-    coach_fb = decision_dict.get("coach_feedback") if eval_mode == "coach" else None
+    coach_fb = (
+        _sanitize_coach_feedback(decision_dict.get("coach_feedback"))
+        if eval_mode == "coach"
+        else None
+    )
 
     if turn_class == "clarifying_question":
         if clarify_count < 2:

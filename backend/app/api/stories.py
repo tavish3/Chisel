@@ -16,7 +16,11 @@ from app.schemas.story_bank import (
     StoryUpdateRequest,
     _clean_tags,
 )
-from app.services.gemini_client import UNTRUSTED_XML_BOUNDARY, ainvoke_with_retry
+from app.services.gemini_client import (
+    UNTRUSTED_XML_BOUNDARY,
+    ainvoke_with_retry,
+    strip_prompt_xml_tags,
+)
 
 router = APIRouter(prefix="/stories", tags=["stories"])
 
@@ -154,11 +158,17 @@ async def create_story(
     entry = StoryBankEntry(
         user_id=current_user.id,
         source_turn_id=turn.id,
-        title=payload.title or auto_star.title.strip() or f"{session.target_role} Story",
-        situation=payload.situation or auto_star.situation.strip() or transcript,
-        task=payload.task or auto_star.task.strip() or question_prompt,
-        action=payload.action or auto_star.action.strip() or transcript,
-        result=payload.result or auto_star.result.strip() or "Outcome captured in interview.",
+        title=(
+            strip_prompt_xml_tags(payload.title or auto_star.title)
+            or f"{session.target_role} Story"
+        ),
+        situation=strip_prompt_xml_tags(payload.situation or auto_star.situation) or transcript,
+        task=strip_prompt_xml_tags(payload.task or auto_star.task) or question_prompt,
+        action=strip_prompt_xml_tags(payload.action or auto_star.action) or transcript,
+        result=(
+            strip_prompt_xml_tags(payload.result or auto_star.result)
+            or "Outcome captured in interview."
+        ),
         tags=merged_tags,
     )
     db.add(entry)

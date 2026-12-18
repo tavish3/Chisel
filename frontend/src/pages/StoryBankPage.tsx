@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { PageShell } from "../components/layout/PageShell";
 import { Badge } from "../components/ui/badge";
+import { BoundedTagRows } from "../components/ui/BoundedTagRows";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
 import { Input } from "../components/ui/input";
@@ -103,7 +104,7 @@ function StoryCard({
     <Card data-testid={`story-card-${story.id}`}>
       <CardHeader className="border-b border-[var(--border-hairline)] pb-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-2">
+          <div className="min-w-0 flex-1 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
               <CardTitle className="text-2xl">{story.title}</CardTitle>
               {story.source_turn_id ? (
@@ -111,15 +112,18 @@ function StoryCard({
               ) : null}
             </div>
             {story.tags.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5">
-                {story.tags.map((tag) => (
-                  <Badge key={tag}>{tag}</Badge>
-                ))}
-              </div>
+              <BoundedTagRows
+                items={story.tags}
+                getKey={(tag) => tag}
+                gapPx={6}
+                maxRows={3}
+                testId={`story-card-tags-${story.id}`}
+                renderItem={(tag) => <Badge className="whitespace-nowrap">{tag}</Badge>}
+              />
             ) : null}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {!editing ? (
               <Button variant="outline" size="sm" onClick={openEditor}>
                 Edit
@@ -503,46 +507,43 @@ export function StoryBankPage({ user }: PageProps) {
         ) : null}
 
         {/* Tag Filter Pills */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              cancelPendingScroll();
-              setSelectedTag("");
-              setPage(1);
-            }}
-            className={cn(
-              "rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer",
-              selectedTag === ""
-                ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-white"
-                : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-            )}
-          >
-            All ({allStories.length})
-          </button>
-          {availableTags.map((tag) => {
-            const active = selectedTag.toLowerCase() === tag.toLowerCase();
+        <BoundedTagRows
+          items={[
+            { id: "__all__", label: `All (${allStories.length})`, isAll: true },
+            ...availableTags.map((tag) => ({ id: tag, label: tag, isAll: false })),
+          ]}
+          getKey={(item) => item.id}
+          gapPx={8}
+          maxRows={3}
+          testId="story-bank-tag-filters"
+          renderItem={(item) => {
+            const active = item.isAll
+              ? selectedTag === ""
+              : selectedTag.toLowerCase() === item.label.toLowerCase();
             return (
               <button
-                key={tag}
                 type="button"
                 onClick={() => {
                   cancelPendingScroll();
-                  setSelectedTag(active ? "" : tag);
+                  setSelectedTag(item.isAll ? "" : active ? "" : item.label);
                   setPage(1);
                 }}
                 className={cn(
-                  "rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer",
-                  active
-                    ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white"
-                    : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                  "whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer",
+                  item.isAll
+                    ? active
+                      ? "border-[var(--ink-primary)] bg-[var(--ink-primary)] text-white"
+                      : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    : active
+                      ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white"
+                      : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
                 )}
               >
-                {tag}
+                {item.label}
               </button>
             );
-          })}
-        </div>
+          }}
+        />
 
         {/* Stories List */}
         {isLoading ? (

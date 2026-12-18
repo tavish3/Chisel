@@ -235,6 +235,14 @@ def _serialize_report(report: Any) -> dict[str, Any] | None:
     }
 
 
+def _voice_silence_error_event(message: str) -> ServerSentEvent:
+    """Build a retryable 422 SSE error event for blank or unreadable voice submissions."""
+    return ServerSentEvent(
+        event="error",
+        data=json.dumps({"status": 422, "retryable": True, "message": message}),
+    )
+
+
 async def _synthesize_voice_sse(
     text: str,
     persona: str,
@@ -901,12 +909,27 @@ async def submit_turn(
                                 )
                                 saved_audio_rel_path = audio_rel_path
                             except Exception as exc:
-                                if not timed_out:
-                                    raise
+                                if (
+                                    not timed_out
+                                    and not cleaned_text
+                                    and not cleaned_scratchpad
+                                ):
+                                    logger.warning(
+                                        "Unreadable voice upload for session %s turn %d: %s",
+                                        session_id,
+                                        db_turn_count,
+                                        exc,
+                                    )
+                                    await stream_db.rollback()
+                                    yield _voice_silence_error_event(
+                                        "Could not read audio from your recording. "
+                                        "Speak clearly before clicking Done Speaking."
+                                    )
+                                    return
                                 logger.warning(
-                                    "Ignoring unreadable timed-out audio for session %s "
+                                    "Ignoring unreadable audio for session %s "
                                     "turn %d: %s",
-                                    sess.id,
+                                    session_id,
                                     db_turn_count,
                                     exc,
                                 )
@@ -918,7 +941,19 @@ async def submit_turn(
                                 pass1_text = await transcribe_live(
                                     abs_audio, custom_vocab=custom_vocab
                                 )
-                                effective_text = pass1_text or cleaned_text
+                                effective_text = (pass1_text or cleaned_text).strip()
+
+                            if not timed_out and not effective_text and not cleaned_scratchpad:
+                                await stream_db.rollback()
+                                if saved_audio_rel_path is not None:
+                                    storage_provider.delete_file(saved_audio_rel_path)
+                                    saved_audio_rel_path = None
+                                yield _voice_silence_error_event(
+                                    "No speech was detected in your recording. "
+                                    "Speak your answer (or share your scratchpad) "
+                                    "before clicking Done Speaking."
+                                )
+                                return
 
                             effective_payload["text"] = effective_text
                             effective_payload["audio_path"] = audio_rel_path

@@ -19,7 +19,7 @@ from sqlalchemy import delete, select
 
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password
-from app.core.storage import LocalStorageProvider, _run_cmd
+from app.core.storage import LocalStorageProvider, _run_cmd, storage_provider
 from app.db.models import InterviewSession, SessionTurn, User
 from app.db.session import async_session_maker, engine
 from app.graphs.live_interview.graph import build_live_interview_graph
@@ -600,6 +600,50 @@ async def test_voice_start_turn_and_audio_range_206_with_ownership(tmp_path: Pat
         assert range_audio.status_code == 206
         assert range_audio.headers["content-range"] == f"bytes 0-63/{len(full_bytes)}"
         assert range_audio.content == full_bytes[:64]
+
+        # 3b. Blank "Done Speaking" (silent audio -> empty Pass 1 STT, timed_out=false) must NOT
+        # advance the interview, must remove the temporary silent file, and must emit a 422 error
+        with (
+            patch("app.api.sessions.transcribe_live", new=AsyncMock(return_value="   ")),
+            patch(
+                "app.graphs.live_interview.nodes.ainvoke_with_retry",
+                new=AsyncMock(side_effect=AssertionError("Must not invoke LLM on silent turn")),
+            ),
+        ):
+            silent_resp = await client_a.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "timed_out": "false"},
+                files={"audio": ("answer.webm", webm_upload, "audio/webm")},
+            )
+        assert silent_resp.status_code == 200
+        silent_events = _parse_sse(silent_resp.text)
+        assert [ev[0] for ev in silent_events] == ["error"]
+        assert silent_events[0][1]["status"] == 422
+        assert "No speech was detected" in silent_events[0][1]["message"]
+        # Turn 2 file must have been cleaned up and session must still have only 3 turns
+        assert not (storage_provider.base_dir / f"sessions/{sid}/turn_3.webm").exists()
+        async with async_session_maker() as db:
+            turn_count_after_silent = len(
+                (
+                    await db.execute(
+                        select(SessionTurn).where(SessionTurn.session_id == uuid.UUID(sid))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert turn_count_after_silent == 3
+
+        # Unreadable sub-frame audio clip on blank Done Speaking returns clean 422 error event
+        unreadable_resp = await client_a.post(
+            f"/api/sessions/{sid}/turn",
+            data={"action_type": "answer", "timed_out": "false"},
+            files={"audio": ("answer.webm", b"not-valid-audio-header", "audio/webm")},
+        )
+        assert unreadable_resp.status_code == 200
+        unreadable_events = _parse_sse(unreadable_resp.text)
+        assert [ev[0] for ev in unreadable_events] == ["error"]
+        assert unreadable_events[0][1]["status"] == 422
 
         # 4. end_early in Voice Mode must NEVER emit interviewer_text or tts_audio
         end_resp = await client_a.post(

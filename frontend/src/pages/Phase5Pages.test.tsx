@@ -14,6 +14,7 @@ vi.mock("recharts", async () => {
   };
 });
 
+import { BoundedTagRows, computeBoundedRows } from "../components/ui/BoundedTagRows";
 import { analyticsApi, checklistApi, sessionsApi, storiesApi } from "../lib/api";
 import type { SessionDetailResponse, SessionSummary, User } from "../lib/types";
 import { HistoryPage } from "./HistoryPage";
@@ -702,5 +703,69 @@ describe("Phase 5 Frontend Pages", () => {
     expect(screen.queryByRole("button", { name: /Drill/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Polish/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Transfer/i })).toBeNull();
+  });
+
+  it("BoundedTagRows keeps <=3 rows wrapping naturally and locks >3 rows to 3 horizontal scrollbar-hidden rows", () => {
+    // 10 items of width 90px in 420px (4 per row -> 3 rows) -> null (natural flex-wrap)
+    expect(computeBoundedRows(Array(10).fill(90), 420, 8, 3)).toBeNull();
+
+    // 18 items of width 90px in 420px (>3 rows) -> locked into 3 balanced horizontal rows
+    const distributed = computeBoundedRows(Array(18).fill(90), 420, 8, 3);
+    expect(distributed).not.toBeNull();
+    expect(distributed).toHaveLength(3);
+    expect(distributed!.flat().sort((a, b) => a - b)).toEqual(
+      Array.from({ length: 18 }, (_, i) => i),
+    );
+
+    const tags = Array.from({ length: 18 }, (_, i) => `tag-${i + 1}`);
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origGetBCR = HTMLElement.prototype.getBoundingClientRect;
+
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return 320;
+      },
+    });
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      return {
+        width: 96,
+        height: 28,
+        top: 0,
+        left: 0,
+        right: 96,
+        bottom: 28,
+        x: 0,
+        y: 0,
+        toJSON: () => {},
+      } as DOMRect;
+    };
+
+    try {
+      render(
+        <BoundedTagRows
+          items={tags}
+          getKey={(t) => t}
+          maxRows={3}
+          gapPx={8}
+          testId="bounded-tags"
+          renderItem={(t) => <button type="button">{t}</button>}
+        />,
+      );
+
+      const container = screen.getByTestId("bounded-tags");
+      expect(container.getAttribute("data-overflow-mode")).toBe("horizontal");
+      expect(container.className).toContain("no-scrollbar");
+      expect(container.className).toContain("overflow-x-auto");
+      expect(screen.getByTestId("bounded-tags-row-0")).toBeTruthy();
+      expect(screen.getByTestId("bounded-tags-row-1")).toBeTruthy();
+      expect(screen.getByTestId("bounded-tags-row-2")).toBeTruthy();
+      expect(screen.queryByTestId("bounded-tags-row-3")).toBeNull();
+    } finally {
+      if (origClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth);
+      }
+      HTMLElement.prototype.getBoundingClientRect = origGetBCR;
+    }
   });
 });

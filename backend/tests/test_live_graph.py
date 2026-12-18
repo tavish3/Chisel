@@ -797,9 +797,14 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
 
 @pytest.mark.asyncio
 async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery() -> None:
-    # 1. TTS markdown hygiene sanitizer strips backticks/bold/headings cleanly
+    # 1. TTS & XML tag hygiene strips backticks/bold/headings & prompt delimiter tags cleanly
     raw_tts = "### Approach\nUse `singleflight` and **TTL jitter** — ```python\nx=1\n```"
     assert _sanitize_tts_text(raw_tts) == "Approach\nUse singleflight and TTL jitter — x=1"
+    leaked = (
+        "In <candidate_answer>your answer</candidate_answer> and "
+        "<scratchpad>notes</scratchpad>, latency < 10ms."
+    )
+    assert _sanitize_tts_text(leaked) == "In your answer and notes, latency < 10ms."
 
     async with _live_app_client() as (client, _uid, created_ids, _cp):
         sid = await _create_session(
@@ -849,14 +854,19 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
         async def track_hint(messages, *, thinking_level, structured_schema=None, **_kw):
             observed_levels.append(("hint", thinking_level))
             assert "<scratchpad>" in messages[1].content
-            return FakeText("Consider `p99` **latency**.")
+            return FakeText(
+                "Consider `p99` **latency** from <candidate_answer>your answer</candidate_answer>."
+            )
 
         with patch("app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_hint):
             h_resp = await client.post(
                 f"/api/sessions/{sid}/turn",
                 data={"action_type": "hint", "scratchpad_snapshot": "SELECT 1;"},
             )
-        assert dict(_parse_sse(h_resp.text))["interviewer_text"]["text"] == "Consider p99 latency."
+        assert (
+            dict(_parse_sse(h_resp.text))["interviewer_text"]["text"]
+            == "Consider p99 latency from your answer."
+        )
 
         async def track_rephrase(_messages, *, thinking_level, structured_schema=None, **_kw):
             observed_levels.append(("rephrase", thinking_level))
@@ -893,14 +903,14 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
         assert len(detail_after_429["turns"]) == turns_before
         assert detail_after_429["current_question_index"] == 0
 
-        # Retrying the same turn succeeds cleanly on core ("medium")
+        # Retrying the same turn succeeds cleanly on core ("medium") & strips XML tags in feedback
         async def track_core_normal(_messages, *, thinking_level, structured_schema=None, **_kw):
             observed_levels.append(("core_normal", thinking_level))
             return TurnDecision(
                 turn_classification="answer",
                 should_probe=False,
                 difficulty_delta=0,
-                coach_feedback="Good answer.",
+                coach_feedback="Good <candidate_answer>answer</candidate_answer>.",
                 interviewer_reply="Next: Core Question 1.",
             )
 
@@ -912,11 +922,14 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
                 data={"action_type": "answer", "text": "Recovered answer for Q0."},
             )
         ok_events = dict(_parse_sse(ok_resp.text))
+        assert ok_events["coach_feedback"]["feedback"] == "Good answer."
         assert ok_events["done"]["current_question_index"] == 1
 
-        # Timed-out core turn -> thinking_level="low" and deterministically forces delta=0/no probe
-        async def track_core_timeout(_messages, *, thinking_level, structured_schema=None, **_kw):
+        # Timed-out core turn -> thinking_level="low", sends shared scratchpad to LLM
+        async def track_core_timeout(messages, *, thinking_level, structured_schema=None, **_kw):
             observed_levels.append(("core_timeout", thinking_level))
+            assert "<scratchpad>" in messages[0].content
+            assert "CREATE INDEX idx ON items(id);" in messages[1].content
             return TurnDecision(
                 turn_classification="answer",
                 should_probe=True,
@@ -930,7 +943,12 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
         ):
             to_resp = await client.post(
                 f"/api/sessions/{sid}/turn",
-                data={"action_type": "answer", "text": "Partial answer", "timed_out": "true"},
+                data={
+                    "action_type": "answer",
+                    "text": "Partial answer",
+                    "timed_out": "true",
+                    "scratchpad_snapshot": "CREATE INDEX idx ON items(id);",
+                },
             )
         to_events = dict(_parse_sse(to_resp.text))
         assert to_events["done"]["current_phase"] == "core"
@@ -938,9 +956,11 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
         assert to_events["done"]["difficulty_level"] == 3
         assert to_events["coach_feedback"]["feedback"] == "Tighten intro on timeout."
 
-        # Answer Q2 -> transitions to closing
-        async def track_core_q2(_messages, *, thinking_level, structured_schema=None, **_kw):
+        # Answer Q2 -> preserves prior shared scratchpad in history & transitions to closing
+        async def track_core_q2(messages, *, thinking_level, structured_schema=None, **_kw):
             observed_levels.append(("core_q2", thinking_level))
+            assert "[Shared Scratchpad]:" in messages[1].content
+            assert "CREATE INDEX idx ON items(id);" in messages[1].content
             return TurnDecision(
                 turn_classification="answer",
                 should_probe=False,
