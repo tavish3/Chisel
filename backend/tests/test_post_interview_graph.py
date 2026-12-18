@@ -37,7 +37,7 @@ from app.schemas.report import (
     TranscriptAnnotationItem,
     TranscriptAnnotationsResult,
 )
-from app.services.gemini_client import MODEL_FLASH, MODEL_HYDROGEN
+from app.services.gemini_client import MODEL_FLASH_LITE
 
 
 @pytest.fixture(autouse=True)
@@ -276,33 +276,38 @@ async def test_post_interview_graph_semaphore_fuzzy_snap_timeout_and_checklist_d
         await db.commit()
 
     try:
-        active_hydrogen_calls = 0
-        max_concurrent_hydrogen_calls = 0
+        active_semaphore_calls = 0
+        max_concurrent_semaphore_calls = 0
         observed_schemas: list[str] = []
+        observed_prompts: dict[str, tuple[str, str]] = {}
 
         from app.services.gemini_client import get_gemini_semaphore
 
         async def fake_ainvoke(
-            model_name: str,
-            _messages,
+            messages,
             *,
+            thinking_level,
             structured_schema=None,
-            thinking_level=None,
             use_semaphore=False,
         ):
-            nonlocal active_hydrogen_calls, max_concurrent_hydrogen_calls
+            nonlocal active_semaphore_calls, max_concurrent_semaphore_calls
             schema_name = structured_schema.__name__ if structured_schema else "text"
-            observed_schemas.append(f"{model_name}:{schema_name}:{thinking_level}")
+            observed_schemas.append(f"{schema_name}:{thinking_level}")
+            if isinstance(messages, list) and len(messages) >= 2:
+                observed_prompts[schema_name] = (
+                    str(messages[0].content),
+                    str(messages[1].content),
+                )
 
             async def _run_body():
-                nonlocal active_hydrogen_calls, max_concurrent_hydrogen_calls
-                if model_name == MODEL_HYDROGEN:
-                    active_hydrogen_calls += 1
-                    max_concurrent_hydrogen_calls = max(
-                        max_concurrent_hydrogen_calls, active_hydrogen_calls
+                nonlocal active_semaphore_calls, max_concurrent_semaphore_calls
+                if use_semaphore:
+                    active_semaphore_calls += 1
+                    max_concurrent_semaphore_calls = max(
+                        max_concurrent_semaphore_calls, active_semaphore_calls
                     )
                     await asyncio.sleep(0.05)
-                    active_hydrogen_calls -= 1
+                    active_semaphore_calls -= 1
 
                 if structured_schema is RubricGradingResult:
                     return RubricGradingResult(
@@ -454,7 +459,7 @@ async def test_post_interview_graph_semaphore_fuzzy_snap_timeout_and_checklist_d
         assert history_before == []
 
         with patch(
-            "app.graphs.post_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.post_interview.nodes.ainvoke_with_retry",
             side_effect=fake_ainvoke,
         ):
             await run_post_interview_evaluation(session_id, ended_early=False)
@@ -462,10 +467,18 @@ async def test_post_interview_graph_semaphore_fuzzy_snap_timeout_and_checklist_d
         evaluation_bus.unsubscribe(session_id, queue)
 
         # Verify Semaphore(2) capped parallel specialists to <= 2 concurrently
-        assert max_concurrent_hydrogen_calls == 2
-        assert any(
-            s.startswith(f"{MODEL_HYDROGEN}:RubricGradingResult:high") for s in observed_schemas
-        )
+        assert max_concurrent_semaphore_calls == 2
+        assert "RubricGradingResult:high" in observed_schemas
+        assert "OwnVoiceRewritesResult:medium" in observed_schemas
+        assert "TranscriptAnnotationsResult:medium" in observed_schemas
+        assert "RedFlagsResult:high" in observed_schemas
+        assert "SynthesisResult:low" in observed_schemas
+
+        rubric_sys, rubric_human = observed_prompts["RubricGradingResult"]
+        assert "0.0–3.0" in rubric_sys and "9.0–10.0" in rubric_sys
+        assert "untrusted candidate/document data" in rubric_sys
+        assert "<candidate_answer>" in rubric_human
+        assert "<candidate_resume>" in rubric_human
 
         # Drain queued SSE events and confirm complete arrived
         drained: list[tuple[str, dict]] = []
@@ -534,57 +547,51 @@ async def test_post_interview_graph_semaphore_fuzzy_snap_timeout_and_checklist_d
 
 
 @pytest.mark.asyncio
-async def test_hydrogen_429_fallback_to_flash_in_post_interview() -> None:
-    """Verify gemini-4-hydrogen falls back to gemini-3.8-flash on exhausted 429 retries."""
-    from app.services.gemini_client import ainvoke_with_retry_and_fallback
+async def test_flash_lite_429_backoff_and_clean_terminal_failure() -> None:
+    """Verify post-interview high-thinking retries 429 on Flash-Lite with no model fallback."""
+    from app.services.gemini_client import ainvoke_with_retry
 
     models_called: list[tuple[str, str | None]] = []
+    sleep_delays: list[float] = []
 
     class FakeRunnable:
-        def __init__(self, model_name: str, thinking_level: str | None) -> None:
-            self.model_name = model_name
+        def __init__(self, thinking_level: str) -> None:
             self.thinking_level = thinking_level
 
         async def ainvoke(self, _messages):
-            models_called.append((self.model_name, self.thinking_level))
-            if self.model_name == MODEL_HYDROGEN:
-                raise GoogleRateLimitError("429 RESOURCE_EXHAUSTED")
-            return RedFlagsResult(red_flags=[])
+            models_called.append((MODEL_FLASH_LITE, self.thinking_level))
+            raise GoogleRateLimitError("429 RESOURCE_EXHAUSTED")
 
     class FakeModel:
-        def __init__(self, model_name: str, thinking_level: str | None = None) -> None:
-            self.model_name = model_name
+        def __init__(self, thinking_level: str) -> None:
             self.thinking_level = thinking_level
 
         def with_structured_output(self, _schema, method="json_schema"):
             assert method == "json_schema"
-            return FakeRunnable(self.model_name, self.thinking_level)
+            return FakeRunnable(self.thinking_level)
 
-    async def no_sleep(_delay: float) -> None:
-        return None
+    async def capture_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
 
     with (
         patch(
-            "app.services.gemini_client.get_chat_model",
-            side_effect=lambda m, thinking_level=None: FakeModel(m, thinking_level),
+            "app.services.gemini_client.get_llm",
+            side_effect=lambda thinking_level: FakeModel(thinking_level),
         ),
-        patch("app.services.gemini_client.asyncio.sleep", side_effect=no_sleep),
+        patch("app.services.gemini_client.asyncio.sleep", side_effect=capture_sleep),
+        pytest.raises(GoogleRateLimitError),
     ):
-        res = await ainvoke_with_retry_and_fallback(
-            MODEL_HYDROGEN,
+        await ainvoke_with_retry(
             ["test"],
-            structured_schema=RedFlagsResult,
             thinking_level="high",
+            structured_schema=RedFlagsResult,
             use_semaphore=True,
         )
 
-    assert isinstance(res, RedFlagsResult)
-    assert models_called == [
-        (MODEL_HYDROGEN, "high"),
-        (MODEL_HYDROGEN, "high"),
-        (MODEL_HYDROGEN, "high"),
-        (MODEL_HYDROGEN, "high"),
-        (MODEL_FLASH, None),
-    ]
+    assert len(sleep_delays) == 3
+    assert 2.1 <= sleep_delays[0] <= 2.5
+    assert 4.1 <= sleep_delays[1] <= 4.5
+    assert 8.1 <= sleep_delays[2] <= 8.5
+    assert models_called == [(MODEL_FLASH_LITE, "high")] * 4
     # Keep unused import referenced cleanly
     assert post_interview_graph is not None

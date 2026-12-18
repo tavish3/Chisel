@@ -120,7 +120,9 @@ def _parse_sse(raw_text: str) -> list[tuple[str, dict]]:
     return events
 
 
-async def _mock_post_interview_llm(_model_name, _messages, *, structured_schema=None, **_kw):
+async def _mock_post_interview_llm(
+    _messages, *, thinking_level=None, structured_schema=None, **_kw
+):
     if structured_schema is RubricGradingResult:
         return RubricGradingResult(
             rubric_scores=[
@@ -170,7 +172,7 @@ async def _mock_post_interview_llm(_model_name, _messages, *, structured_schema=
 async def test_disconnect_after_session_ended_launches_eval_and_retry_keeps_partial() -> None:
     async with _app_with_checkpointer() as (client, other_client, _uid, created_ids, _cp):
         with patch(
-            "app.api.sessions.ainvoke_with_retry_and_fallback",
+            "app.api.sessions.ainvoke_with_retry",
             new=AsyncMock(side_effect=RuntimeError("skip titling")),
         ):
             create_resp = await client.post(
@@ -215,7 +217,7 @@ async def test_disconnect_after_session_ended_launches_eval_and_retry_keeps_part
             ]
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=plan),
         ):
             start_resp = await client.post(f"/api/sessions/{sid}/start")
@@ -229,7 +231,7 @@ async def test_disconnect_after_session_ended_launches_eval_and_retry_keeps_part
             interviewer_reply="How do you scale queues?",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=ans_dec),
         ):
             turn1 = await client.post(
@@ -241,7 +243,7 @@ async def test_disconnect_after_session_ended_launches_eval_and_retry_keeps_part
         # Early exit: disconnect IMMEDIATELY after seeing `event: session_ended` (before `done`)!
         # BackgroundTasks must STILL launch post_interview_graph.
         with patch(
-            "app.graphs.post_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.post_interview.nodes.ainvoke_with_retry",
             side_effect=_mock_post_interview_llm,
         ):
             saw_session_ended = False
@@ -294,7 +296,7 @@ async def test_disconnect_after_session_ended_launches_eval_and_retry_keeps_part
         assert _parse_sse(failed_sse.text)[0][0] == "error"
 
         with patch(
-            "app.graphs.post_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.post_interview.nodes.ainvoke_with_retry",
             side_effect=_mock_post_interview_llm,
         ):
             retry_resp = await client.post(f"/api/sessions/{sid}/retry-evaluation")
@@ -516,7 +518,7 @@ async def test_unhandled_evaluation_failure_sets_failed_status_and_emits_error()
 
         evaluation_bus.reset_session(sid)
         with patch(
-            "app.graphs.post_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.post_interview.nodes.ainvoke_with_retry",
             side_effect=RuntimeError("Boom inside specialist"),
         ):
             await run_post_interview_evaluation(sid, ended_early=False)

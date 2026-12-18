@@ -31,9 +31,8 @@ from app.services.delivery_metrics import (
     compute_voice_delivery_metrics,
 )
 from app.services.gemini_client import (
-    MODEL_FLASH_LITE,
-    MODEL_HYDROGEN,
-    ainvoke_with_retry_and_fallback,
+    UNTRUSTED_XML_BOUNDARY,
+    ainvoke_with_retry,
 )
 from app.services.presets import PERSONA_BY_ID, ROUND_CONFIGS
 from app.services.stt_service import transcribe_verbatim_with_timestamps
@@ -280,14 +279,21 @@ def _format_question_turns_block(
         if t.get("clarification_quality"):
             flags.append(f"clarification_quality={t['clarification_quality']}")
         flag_str = f" ({', '.join(flags)})" if flags else ""
+        tx = t.get("transcript") or ""
+        rendered_tx = (
+            f"<candidate_answer>{tx}</candidate_answer>"
+            if t.get("speaker") == "candidate"
+            else tx
+        )
         turn_line = (
             f"[turn_index={t['turn_index']} | {speaker} | {action}{flag_str}]: "
-            f"{t['transcript']}"
+            f"{rendered_tx}"
         )
         lines.append(turn_line)
         if t.get("scratchpad_snapshot"):
             lines.append(
-                f"[Scratchpad shared on turn {t['turn_index']}]:\n{t['scratchpad_snapshot']}"
+                f"[Scratchpad shared on turn {t['turn_index']}]:\n"
+                f"<scratchpad>\n{t['scratchpad_snapshot']}\n</scratchpad>"
             )
     return "\n".join(lines)
 
@@ -297,13 +303,18 @@ def _format_all_candidate_turns(turns: list[dict[str, Any]]) -> str:
     for t in turns:
         if t.get("speaker") != "candidate":
             continue
+        tx = t.get("transcript") or ""
         lines.append(
             f"[turn_index={t['turn_index']} | phase={t.get('phase')} | "
             f"question_index={t.get('question_index')} | action={t.get('action_type')} | "
-            f"timed_out={bool(t.get('timed_out'))}]: {t.get('transcript') or ''}"
+            f"timed_out={bool(t.get('timed_out'))}]: "
+            f"<candidate_answer>{tx}</candidate_answer>"
         )
         if t.get("scratchpad_snapshot"):
-            lines.append(f"[Scratchpad on turn {t['turn_index']}]: {t['scratchpad_snapshot']}")
+            lines.append(
+                f"[Scratchpad on turn {t['turn_index']}]: "
+                f"<scratchpad>\n{t['scratchpad_snapshot']}\n</scratchpad>"
+            )
     return "\n".join(lines)
 
 
@@ -434,6 +445,14 @@ async def rubric_evidence_grader(state: PostInterviewState) -> dict[str, Any]:
             if closing_candidate_turns
             else "there were NO candidate closing turns, so return closing_questions_grade=null."
         )
+        + (
+            "\n\nScoring Anchors (0.0 to 10.0 — avoid score clustering):"
+            "\n- 0.0–3.0: Missing, incorrect, or dodged the question."
+            "\n- 4.0–6.0: Surface-level or unstructured; lacks concrete depth or trade-offs."
+            "\n- 7.0–8.0: Solid engineering/product judgment with minor gaps."
+            "\n- 9.0–10.0: Senior-bar depth with concrete metrics, edge cases, and trade-offs.\n"
+        )
+        + f"{UNTRUSTED_XML_BOUNDARY}"
     )
 
     blocks = [
@@ -442,21 +461,26 @@ async def rubric_evidence_grader(state: PostInterviewState) -> dict[str, Any]:
     ]
     if closing_turns_all:
         closing_lines = [
-            f"[{t.get('speaker')} | {t.get('action_type')}]: {t.get('transcript')}"
+            f"[{t.get('speaker')} | {t.get('action_type')}]: "
+            + (
+                f"<candidate_answer>{t.get('transcript')}</candidate_answer>"
+                if t.get("speaker") == "candidate"
+                else str(t.get("transcript") or "")
+            )
             for t in closing_turns_all
         ]
         blocks.append("=== Closing Phase ===\n" + "\n".join(closing_lines))
 
+    ctx_brief = state.get("context_brief") or {}
     user_content = (
-        f"Context Brief:\n{state.get('context_brief') or {}}\n\n"
+        f"Context Brief:\n<candidate_resume>{ctx_brief}</candidate_resume>\n\n"
         + "\n\n".join(blocks)
     )
 
-    result: RubricGradingResult = await ainvoke_with_retry_and_fallback(
-        MODEL_HYDROGEN,
+    result: RubricGradingResult = await ainvoke_with_retry(
         [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
-        structured_schema=RubricGradingResult,
         thinking_level="high",
+        structured_schema=RubricGradingResult,
         use_semaphore=True,
     )
 
@@ -570,7 +594,8 @@ async def own_voice_rewriter(state: PostInterviewState) -> dict[str, Any]:
         "or substitute generic textbook answers.\n"
         "2. Tighten structure "
         "(e.g., crisp STAR or problem -> architecture -> trade-off -> outcome).\n"
-        "3. Return one OwnVoiceRewriteItem per attempted question_index listed below."
+        "3. Return one OwnVoiceRewriteItem per attempted question_index listed below.\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
 
     warmup_context = "\n".join(
@@ -582,17 +607,17 @@ async def own_voice_rewriter(state: PostInterviewState) -> dict[str, Any]:
         _format_question_turns_block(turns, q_idx, _question_text_from_plan(question_plan, q_idx))
         for q_idx in attempted_indices
     ]
+    ctx_brief = state.get("context_brief") or {}
     user_content = (
-        f"Candidate Context Brief:\n{state.get('context_brief') or {}}\n\n"
-        f"Warm-up Background:\n{warmup_context or 'N/A'}\n\n"
+        f"Candidate Context Brief:\n<candidate_resume>{ctx_brief}</candidate_resume>\n\n"
+        f"Warm-up Background:\n<candidate_answer>{warmup_context or 'N/A'}</candidate_answer>\n\n"
         + "\n\n".join(blocks)
     )
 
-    result: OwnVoiceRewritesResult = await ainvoke_with_retry_and_fallback(
-        MODEL_HYDROGEN,
+    result: OwnVoiceRewritesResult = await ainvoke_with_retry(
         [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        thinking_level="medium",
         structured_schema=OwnVoiceRewritesResult,
-        thinking_level="high",
         use_semaphore=True,
     )
 
@@ -637,15 +662,15 @@ async def transcript_annotator(state: PostInterviewState) -> dict[str, Any]:
         "3. Use label='strong' for concrete metrics/decisions/deep insight, 'vague' for "
         "hand-wavy claims lacking specifics, 'missed' for missed core requirements or edge cases, "
         "and 'neutral' for contextual transitions.\n"
-        "4. Include a concise, helpful tooltip_note explaining why the span was flagged."
+        "4. Include a concise, helpful tooltip_note explaining why the span was flagged.\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
     user_content = _format_all_candidate_turns(turns)
 
-    result: TranscriptAnnotationsResult = await ainvoke_with_retry_and_fallback(
-        MODEL_HYDROGEN,
+    result: TranscriptAnnotationsResult = await ainvoke_with_retry(
         [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        thinking_level="medium",
         structured_schema=TranscriptAnnotationsResult,
-        thinking_level="high",
         use_semaphore=True,
     )
 
@@ -705,15 +730,15 @@ async def red_flag_detector(state: PostInterviewState) -> dict[str, Any]:
         "Rules:\n"
         "1. Only report real, evidence-backed red flags (return an empty list if none exist).\n"
         "2. Set severity to 'warning' or 'critical'.\n"
-        "3. Provide a verbatim candidate quote in evidence_quote and a clear explanation."
+        "3. Provide a verbatim candidate quote in evidence_quote and a clear explanation.\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
     user_content = _format_all_candidate_turns(turns) or "No candidate turns recorded."
 
-    result: RedFlagsResult = await ainvoke_with_retry_and_fallback(
-        MODEL_HYDROGEN,
+    result: RedFlagsResult = await ainvoke_with_retry(
         [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
-        structured_schema=RedFlagsResult,
         thinking_level="high",
+        structured_schema=RedFlagsResult,
         use_semaphore=True,
     )
 
@@ -789,23 +814,25 @@ async def _build_retake_comparison(
         "1. In improvements_verified, list 1-4 concrete improvements demonstrated in this retake "
         "compared to the parent (e.g., stronger metrics, resolved gaps, cleaner pacing).\n"
         "2. In remaining_gaps, list 1-3 concrete gaps that still need work.\n"
-        "3. In verdict, provide a sharp 2-3 sentence editorial comparison summary."
+        "3. In verdict, provide a sharp 2-3 sentence editorial comparison summary.\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
     user_content = (
         f"Pillar Deltas: {pillar_deltas}\n\n"
+        "<candidate_answer>\n"
         f"Parent Rubric Scores:\n{parent_report.rubric_scores}\n\n"
         f"Current Rubric Scores:\n{rubric_scores}\n\n"
         f"Parent Question Evaluations:\n{parent_report.question_evaluations}\n\n"
         f"Current Question Evaluations:\n{question_evaluations}\n\n"
         f"Parent Voice Delivery:\n{parent_report.voice_delivery_metrics}\n\n"
-        f"Current Voice Delivery:\n{state.get('voice_delivery_metrics')}"
+        f"Current Voice Delivery:\n{state.get('voice_delivery_metrics')}\n"
+        "</candidate_answer>"
     )
 
-    llm_diff: RetakeComparisonLLMOutput = await ainvoke_with_retry_and_fallback(
-        MODEL_HYDROGEN,
+    llm_diff: RetakeComparisonLLMOutput = await ainvoke_with_retry(
         [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
-        structured_schema=RetakeComparisonLLMOutput,
         thinking_level="high",
+        structured_schema=RetakeComparisonLLMOutput,
         use_semaphore=True,
     )
 
@@ -912,19 +939,22 @@ async def retake_diff_and_synthesize(state: PostInterviewState) -> dict[str, Any
             "Rules:\n"
             "1. Output 2-5 concise AreaOfImprovement items (priority: high|medium|low).\n"
             "2. Propose new_checklist_items ({topic, action_item}) ONLY if not already covered "
-            "by the user's existing checklist items below."
+            "by the user's existing checklist items below.\n"
+            f"{UNTRUSTED_XML_BOUNDARY}"
         )
         synth_user = (
+            "<candidate_answer>\n"
             f"Rubric Scores:\n{rubric_scores}\n\n"
             f"Question Evaluations:\n{question_evaluations}\n\n"
-            f"Red Flags:\n{state.get('red_flags') or []}\n\n"
+            f"Red Flags:\n{state.get('red_flags') or []}\n"
+            "</candidate_answer>\n\n"
             f"Existing Study Checklist Items for {state['target_role']}:\n"
             + ("\n".join(existing_summary) if existing_summary else "None yet.")
         )
 
-        synthesis: SynthesisResult = await ainvoke_with_retry_and_fallback(
-            MODEL_FLASH_LITE,
+        synthesis: SynthesisResult = await ainvoke_with_retry(
             [SystemMessage(content=synth_system), HumanMessage(content=synth_user)],
+            thinking_level="low",
             structured_schema=SynthesisResult,
         )
 

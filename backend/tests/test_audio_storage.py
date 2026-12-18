@@ -276,7 +276,7 @@ async def test_voice_start_turn_and_audio_range_206_with_ownership(tmp_path: Pat
 
     async with _voice_app_clients() as (client_a, client_b, _uid_a, created_ids):
         with patch(
-            "app.api.sessions.ainvoke_with_retry_and_fallback",
+            "app.api.sessions.ainvoke_with_retry",
             new=AsyncMock(side_effect=RuntimeError("skip titling")),
         ):
             create_resp = await client_a.post(
@@ -333,7 +333,7 @@ async def test_voice_start_turn_and_audio_range_206_with_ownership(tmp_path: Pat
         # 1. Voice /start emits interviewer_text, tts_audio, done
         with (
             patch(
-                "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+                "app.graphs.live_interview.nodes.ainvoke_with_retry",
                 new=AsyncMock(return_value=plan),
             ),
             patch("app.api.sessions.synthesize_speech", new=AsyncMock(return_value=tts_payload)),
@@ -358,7 +358,7 @@ async def test_voice_start_turn_and_audio_range_206_with_ownership(tmp_path: Pat
                 new=AsyncMock(return_value="We used singleflight request coalescing in Go."),
             ) as mock_stt,
             patch(
-                "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+                "app.graphs.live_interview.nodes.ainvoke_with_retry",
                 new=AsyncMock(return_value=turn_decision),
             ),
             patch("app.api.sessions.synthesize_speech", new=AsyncMock(return_value=None)),

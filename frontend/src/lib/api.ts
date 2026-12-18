@@ -144,6 +144,19 @@ function dispatchSseFrame(rawFrame: string, handlers: LiveSseHandlers): void {
     case "done":
       handlers.onDone?.(parsed as SseDoneEvent);
       break;
+    case "error": {
+      const errObj =
+        typeof parsed === "object" && parsed !== null
+          ? (parsed as { status?: number; message?: string })
+          : {};
+      throw new ApiError(
+        typeof errObj.status === "number" ? errObj.status : 503,
+        typeof errObj.message === "string" && errObj.message
+          ? errObj.message
+          : "Streaming request failed.",
+        parsed,
+      );
+    }
     default:
       break;
   }

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from langchain_google_genai.chat_models import GoogleRateLimitError
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -16,7 +17,7 @@ from app.core.security import create_access_token, hash_password
 from app.db.models import InterviewSession, SessionTurn, User
 from app.db.session import async_session_maker, engine
 from app.graphs.live_interview.graph import build_live_interview_graph
-from app.graphs.live_interview.nodes import current_question_text
+from app.graphs.live_interview.nodes import _sanitize_tts_text, current_question_text
 from app.graphs.live_interview.state import (
     ClosingTurnDecision,
     PlannedQuestion,
@@ -122,7 +123,7 @@ async def _create_session(
     length_preset: str = "sprint_10m",
 ) -> str:
     with patch(
-        "app.api.sessions.ainvoke_with_retry_and_fallback",
+        "app.api.sessions.ainvoke_with_retry",
         new=AsyncMock(side_effect=RuntimeError("skip titling llm")),
     ):
         resp = await client.post(
@@ -212,7 +213,7 @@ async def test_start_idempotency_guards_pause_resume_and_early_exit() -> None:
         # /start invokes plan_session once and persists turn 0
         plan_mock = AsyncMock(return_value=_sample_plan(3))
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=plan_mock,
         ):
             start1 = await client.post(f"/api/sessions/{sid}/start")
@@ -225,7 +226,7 @@ async def test_start_idempotency_guards_pause_resume_and_early_exit() -> None:
 
         # Second /start is idempotent and does NOT call LLM again
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(side_effect=AssertionError("Must not re-run plan_session")),
         ):
             start2 = await client.post(f"/api/sessions/{sid}/start")
@@ -250,7 +251,7 @@ async def test_start_idempotency_guards_pause_resume_and_early_exit() -> None:
             interviewer_reply="Great intro. Core Question 0: Explain trade-off 0.",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=warmup_decision),
         ):
             warmup_turn = await client.post(
@@ -305,7 +306,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
             client, created_ids, eval_mode="coach", warmup_enabled=False, adaptive_difficulty=True
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=_sample_plan(3)),
         ):
             await client.post(f"/api/sessions/{sid}/start")
@@ -336,7 +337,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
         )
         for idx, decision in enumerate((c1, c2, c3), start=1):
             with patch(
-                "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+                "app.graphs.live_interview.nodes.ainvoke_with_retry",
                 new=AsyncMock(return_value=decision),
             ):
                 r = await client.post(
@@ -356,7 +357,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
                 self.content = content
 
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=FakeTextResp("Consider write amplification.")),
         ):
             hint_r = await client.post(
@@ -366,7 +367,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
         assert hint_r.status_code == 200
 
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=FakeTextResp("In other words, explain trade-off 0.")),
         ):
             rephrase_r = await client.post(
@@ -399,7 +400,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
         )
         for payload in (a0, p1, p2_override):
             with patch(
-                "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+                "app.graphs.live_interview.nodes.ainvoke_with_retry",
                 new=AsyncMock(return_value=payload),
             ):
                 resp = await client.post(
@@ -421,7 +422,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
             interviewer_reply="Ignored probe on timeout",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=timed_out_decision),
         ):
             to_resp = await client.post(
@@ -441,7 +442,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
             interviewer_reply="Thanks! Any questions for us?",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=finish_core),
         ):
             q2_resp = await client.post(
@@ -464,7 +465,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
             coach_feedback="Strong wrap-up question.",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=cq1),
         ):
             r_cq1 = await client.post(
@@ -476,7 +477,7 @@ async def test_probing_cap_clarify_cap_timeout_adaptive_and_closing_flow() -> No
         assert ev_cq1["done"]["current_phase"] == "closing"
 
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=cq2),
         ):
             r_cq2 = await client.post(
@@ -503,7 +504,7 @@ async def test_probed_then_early_exit_crash_recovery_and_concurrent_lock() -> No
     async with _live_app_client() as (client, _uid, created_ids, _cp):
         sid = await _create_session(client, created_ids, eval_mode="coach", warmup_enabled=False)
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=_sample_plan(3)),
         ):
             await client.post(f"/api/sessions/{sid}/start")
@@ -517,7 +518,7 @@ async def test_probed_then_early_exit_crash_recovery_and_concurrent_lock() -> No
             interviewer_reply="Can you give a concrete metric?",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=probed_ans),
         ):
             r1 = await client.post(
@@ -540,7 +541,7 @@ async def test_probed_then_early_exit_crash_recovery_and_concurrent_lock() -> No
             interviewer_reply="Recovered next question: Core Question 1.",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=crash_decision),
         ):
             await graph.ainvoke(
@@ -559,7 +560,7 @@ async def test_probed_then_early_exit_crash_recovery_and_concurrent_lock() -> No
 
         # Retry /turn must reconcile losslessly WITHOUT re-calling LLM
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(side_effect=AssertionError("Crash recovery must NOT re-call LLM")),
         ):
             rec_resp = await client.post(
@@ -595,7 +596,7 @@ async def test_probed_then_early_exit_crash_recovery_and_concurrent_lock() -> No
                 interviewer_reply="Next question.",
             )
 
-        with patch("app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback", new=slow_llm):
+        with patch("app.graphs.live_interview.nodes.ainvoke_with_retry", new=slow_llm):
             first_task = asyncio.create_task(
                 client.post(
                     f"/api/sessions/{sid}/turn",
@@ -640,7 +641,7 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
             client, created_ids, eval_mode="coach", warmup_enabled=False, adaptive_difficulty=False
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=_sample_plan(3)),
         ):
             await client.post(f"/api/sessions/{sid}/start")
@@ -655,7 +656,7 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
                 self.content = content
 
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=FakeTextResp("Recovered hint text.")),
         ):
             await graph.ainvoke(
@@ -673,7 +674,7 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
             )
 
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(side_effect=AssertionError("Must not re-run hint LLM")),
         ):
             hint_rec = await client.post(
@@ -685,7 +686,7 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
 
         # Simulate crash during rephrase (+1 message in checkpoint, 0 new in DB)
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=FakeTextResp("Recovered rephrase text.")),
         ):
             await graph.ainvoke(
@@ -703,7 +704,7 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
             )
 
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(side_effect=AssertionError("Must not re-run rephrase LLM")),
         ):
             rephrase_rec = await client.post(
@@ -730,7 +731,7 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
                 adapted_next_question="Should never overwrite plan",
             )
             with patch(
-                "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+                "app.graphs.live_interview.nodes.ainvoke_with_retry",
                 new=AsyncMock(return_value=adv),
             ):
                 adv_resp = await client.post(
@@ -752,7 +753,7 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
             interviewer_reply="Thanks for your time today, goodbye!",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=done_dec),
         ):
             close_resp = await client.post(
@@ -767,7 +768,7 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
         # Second session: crash during end_early -> recovery must NOT emit interviewer_text
         sid2 = await _create_session(client, created_ids, eval_mode="coach", warmup_enabled=False)
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=_sample_plan(1)),
         ):
             await client.post(f"/api/sessions/{sid2}/start")
@@ -792,4 +793,195 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
         rec_end_events = _parse_sse(rec_end.text)
         assert all(name != "interviewer_text" for name, _ in rec_end_events)
         assert dict(rec_end_events)["session_ended"] == {"status": "partial", "has_report": False}
+
+
+@pytest.mark.asyncio
+async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery() -> None:
+    # 1. TTS markdown hygiene sanitizer strips backticks/bold/headings cleanly
+    raw_tts = "### Approach\nUse `singleflight` and **TTL jitter** — ```python\nx=1\n```"
+    assert _sanitize_tts_text(raw_tts) == "Approach\nUse singleflight and TTL jitter — x=1"
+
+    async with _live_app_client() as (client, _uid, created_ids, _cp):
+        sid = await _create_session(
+            client,
+            created_ids,
+            eval_mode="coach",
+            warmup_enabled=True,
+            adaptive_difficulty=True,
+        )
+
+        observed_levels: list[tuple[str, str]] = []
+
+        async def track_plan(messages, *, thinking_level, structured_schema=None, **_kw):
+            observed_levels.append(("plan", thinking_level))
+            assert "<interview_topic>" in messages[1].content
+            return _sample_plan(2)
+
+        with patch("app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_plan):
+            start_resp = await client.post(f"/api/sessions/{sid}/start")
+        assert start_resp.status_code == 200
+
+        # Warmup -> thinking_level="low"
+        async def track_warmup(messages, *, thinking_level, structured_schema=None, **_kw):
+            observed_levels.append(("warmup", thinking_level))
+            assert "<candidate_answer>" in messages[1].content
+            return TurnDecision(
+                turn_classification="answer",
+                should_probe=False,
+                difficulty_delta=0,
+                interviewer_reply="Thanks! Core Question 0: Explain **trade-off** `0`.",
+            )
+
+        with patch("app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_warmup):
+            w_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "I build backend systems."},
+            )
+        w_events = dict(_parse_sse(w_resp.text))
+        assert "**" not in w_events["interviewer_text"]["text"]
+        assert "`" not in w_events["interviewer_text"]["text"]
+
+        # Hint -> thinking_level="low", Rephrase -> thinking_level="minimal"
+        class FakeText:
+            def __init__(self, content: str) -> None:
+                self.content = content
+
+        async def track_hint(messages, *, thinking_level, structured_schema=None, **_kw):
+            observed_levels.append(("hint", thinking_level))
+            assert "<scratchpad>" in messages[1].content
+            return FakeText("Consider `p99` **latency**.")
+
+        with patch("app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_hint):
+            h_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "hint", "scratchpad_snapshot": "SELECT 1;"},
+            )
+        assert dict(_parse_sse(h_resp.text))["interviewer_text"]["text"] == "Consider p99 latency."
+
+        async def track_rephrase(_messages, *, thinking_level, structured_schema=None, **_kw):
+            observed_levels.append(("rephrase", thinking_level))
+            return FakeText("Rephrased: explain **trade-off** 0.")
+
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_rephrase
+        ):
+            r_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "rephrase"},
+            )
+        assert dict(_parse_sse(r_resp.text))["interviewer_text"]["text"] == (
+            "Rephrased: explain trade-off 0."
+        )
+
+        # Terminal 429 during /turn emits SSE error 503 WITHOUT mutating DB or checkpoint parity!
+        turns_before = len((await client.get(f"/api/sessions/{sid}")).json()["turns"])
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
+            new=AsyncMock(side_effect=GoogleRateLimitError("429 RESOURCE_EXHAUSTED")),
+        ):
+            err_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "Answer interrupted by 429."},
+            )
+        assert err_resp.status_code == 200
+        err_events = _parse_sse(err_resp.text)
+        assert err_events[0][0] == "error"
+        assert err_events[0][1]["status"] == 503
+        assert err_events[0][1]["retryable"] is True
+
+        detail_after_429 = (await client.get(f"/api/sessions/{sid}")).json()
+        assert len(detail_after_429["turns"]) == turns_before
+        assert detail_after_429["current_question_index"] == 0
+
+        # Retrying the same turn succeeds cleanly on core ("medium")
+        async def track_core_normal(_messages, *, thinking_level, structured_schema=None, **_kw):
+            observed_levels.append(("core_normal", thinking_level))
+            return TurnDecision(
+                turn_classification="answer",
+                should_probe=False,
+                difficulty_delta=0,
+                coach_feedback="Good answer.",
+                interviewer_reply="Next: Core Question 1.",
+            )
+
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_core_normal
+        ):
+            ok_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "Recovered answer for Q0."},
+            )
+        ok_events = dict(_parse_sse(ok_resp.text))
+        assert ok_events["done"]["current_question_index"] == 1
+
+        # Timed-out core turn -> thinking_level="low" and deterministically forces delta=0/no probe
+        async def track_core_timeout(_messages, *, thinking_level, structured_schema=None, **_kw):
+            observed_levels.append(("core_timeout", thinking_level))
+            return TurnDecision(
+                turn_classification="answer",
+                should_probe=True,
+                difficulty_delta=1,
+                coach_feedback="Tighten intro on timeout.",
+                interviewer_reply="Should be ignored on timeout.",
+            )
+
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_core_timeout
+        ):
+            to_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "Partial answer", "timed_out": "true"},
+            )
+        to_events = dict(_parse_sse(to_resp.text))
+        assert to_events["done"]["current_phase"] == "core"
+        assert to_events["done"]["current_question_index"] == 2
+        assert to_events["done"]["difficulty_level"] == 3
+        assert to_events["coach_feedback"]["feedback"] == "Tighten intro on timeout."
+
+        # Answer Q2 -> transitions to closing
+        async def track_core_q2(_messages, *, thinking_level, structured_schema=None, **_kw):
+            observed_levels.append(("core_q2", thinking_level))
+            return TurnDecision(
+                turn_classification="answer",
+                should_probe=False,
+                difficulty_delta=0,
+                interviewer_reply="Any questions for us?",
+            )
+
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_core_q2
+        ):
+            q2_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "Q2 answer."},
+            )
+        assert dict(_parse_sse(q2_resp.text))["done"]["current_phase"] == "closing"
+
+        # Closing -> thinking_level="low"
+        async def track_closing(_messages, *, thinking_level, structured_schema=None, **_kw):
+            observed_levels.append(("closing", thinking_level))
+            return ClosingTurnDecision(
+                turn_classification="closing_done",
+                interviewer_reply="Thanks for **joining**, goodbye!",
+            )
+
+        with patch("app.graphs.live_interview.nodes.ainvoke_with_retry", side_effect=track_closing):
+            c_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "No questions, thank you!"},
+            )
+        c_events = dict(_parse_sse(c_resp.text))
+        assert c_events["interviewer_text"]["text"] == "Thanks for joining, goodbye!"
+        assert c_events["done"]["current_phase"] == "finished"
+
+        assert observed_levels == [
+            ("plan", "medium"),
+            ("warmup", "low"),
+            ("hint", "low"),
+            ("rephrase", "minimal"),
+            ("core_normal", "medium"),
+            ("core_timeout", "low"),
+            ("core_q2", "medium"),
+            ("closing", "low"),
+        ]
 

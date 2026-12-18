@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Literal
 
 from docx import Document
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from app.services.gemini_client import MODEL_FLASH, ainvoke_with_retry_and_fallback
+from app.services.gemini_client import UNTRUSTED_XML_BOUNDARY, ainvoke_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -66,22 +66,29 @@ def extract_docx_text(content: bytes) -> str:
 
 
 async def parse_resume_bytes(filename: str, content: bytes) -> ParsedResume:
-    """Parse a .pdf (multimodal Gemini 3.8 Flash) or .docx (python-docx + Gemini 3.8 Flash)."""
+    """Parse a .pdf (multimodal Flash-Lite) or .docx (python-docx + Flash-Lite)."""
     ext = Path(filename).suffix.lower()
-    instruction = (
-        "Extract structured career profile details from this resume. "
+    system_prompt = (
+        "Extract structured career profile details from the provided resume.\n"
         "Return concise skills (technical tools, languages, frameworks, methodologies), "
         "notable projects (each as one clear sentence naming the project, stack, and outcome), "
         "estimated total years of professional experience (0.0 if student/fresher), "
         "a 2-3 sentence summary, and detected_level strictly from: "
-        "fresher, junior, mid, senior, lead, career_switcher."
+        "fresher, junior, mid, senior, lead, career_switcher.\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
 
     if ext == ".pdf":
         pdf_b64 = base64.b64encode(content).decode("utf-8")
         message = HumanMessage(
             content=[
-                {"type": "text", "text": instruction},
+                {
+                    "type": "text",
+                    "text": (
+                        "<candidate_resume>Attached PDF resume for structured extraction."
+                        "</candidate_resume>"
+                    ),
+                },
                 {
                     "type": "file",
                     "source_type": "base64",
@@ -93,14 +100,14 @@ async def parse_resume_bytes(filename: str, content: bytes) -> ParsedResume:
     elif ext == ".docx":
         extracted_text = extract_docx_text(content)
         message = HumanMessage(
-            content=f"{instruction}\n\nResume text:\n{extracted_text}"
+            content=f"<candidate_resume>\n{extracted_text}\n</candidate_resume>"
         )
     else:
         raise ValueError("Unsupported resume format. Only .pdf and .docx are accepted.")
 
-    parsed: ParsedResume = await ainvoke_with_retry_and_fallback(
-        MODEL_FLASH,
-        [message],
+    parsed: ParsedResume = await ainvoke_with_retry(
+        [SystemMessage(content=system_prompt), message],
+        thinking_level="low",
         structured_schema=ParsedResume,
     )
     return parsed
@@ -135,22 +142,25 @@ async def build_gap_analysis(
     """Build context_brief containing GapAnalysis fields and custom_vocab[]."""
     cleaned_jd = (jd_text or "").strip()
     if resume_json and cleaned_jd:
-        prompt = (
-            "Cross-reference this candidate resume summary against the target job description.\n"
+        system_prompt = (
+            "Cross-reference the candidate resume summary against the target job description.\n"
             "Identify:\n"
             "- matched_skills: skills/technologies present in both resume and JD\n"
             "- missing_jd_skills: key JD requirements missing or weak on the resume\n"
             "- claimed_projects_to_probe: specific resume projects/claims worth deep probing\n"
             "- stretch_gap_summary: 2-3 sentence summary of fit and key gaps to test\n"
             "- custom_vocab: up to 30 technical terms, acronyms, and proper nouns from "
-            "the JD and resume\n\n"
-            f"Resume JSON:\n{resume_json}\n\n"
-            f"Job Description:\n{cleaned_jd[:6000]}"
+            "the JD and resume\n"
+            f"{UNTRUSTED_XML_BOUNDARY}"
+        )
+        prompt = (
+            f"<candidate_resume>\n{resume_json}\n</candidate_resume>\n\n"
+            f"<job_description>\n{cleaned_jd[:6000]}\n</job_description>"
         )
         try:
-            gap: GapAnalysisOutput = await ainvoke_with_retry_and_fallback(
-                MODEL_FLASH,
-                [HumanMessage(content=prompt)],
+            gap: GapAnalysisOutput = await ainvoke_with_retry(
+                [SystemMessage(content=system_prompt), HumanMessage(content=prompt)],
+                thinking_level="medium",
                 structured_schema=GapAnalysisOutput,
             )
             return gap.model_dump()

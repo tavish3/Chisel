@@ -451,7 +451,7 @@ async def test_post_interview_voice_runs_pass2_only_on_core_and_aligns_segments(
             ],
         )
 
-    async def fake_llm(_model, _msgs, *, structured_schema=None, **_kw):
+    async def fake_llm(_msgs, *, thinking_level=None, structured_schema=None, **_kw):
         if structured_schema is RubricGradingResult:
             return RubricGradingResult(
                 rubric_scores=[
@@ -514,7 +514,7 @@ async def test_post_interview_voice_runs_pass2_only_on_core_and_aligns_segments(
                 side_effect=fake_pass2,
             ),
             patch(
-                "app.graphs.post_interview.nodes.ainvoke_with_retry_and_fallback",
+                "app.graphs.post_interview.nodes.ainvoke_with_retry",
                 side_effect=fake_llm,
             ),
         ):

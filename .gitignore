@@ -12,3 +12,4 @@ frontend/dist/
 .DS_Store
 plan.md
 spec.md
+gemini_3_5_flash_lite_migration_guide.md

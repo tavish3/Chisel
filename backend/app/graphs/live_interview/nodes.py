@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -11,13 +12,33 @@ from app.graphs.live_interview.state import (
     TurnDecision,
 )
 from app.services.gemini_client import (
-    MODEL_FLASH,
-    MODEL_FLASH_LITE,
-    ainvoke_with_retry_and_fallback,
+    UNTRUSTED_XML_BOUNDARY,
+    FlashLiteThinkingLevel,
+    ainvoke_with_retry,
 )
 from app.services.presets import LENGTH_PRESETS, PERSONA_BY_ID, ROUND_CONFIGS
 
 logger = logging.getLogger(__name__)
+
+_CODE_FENCE_RE = re.compile(r"```[A-Za-z0-9_+-]*\n?|```")
+_BOLD_ASTERISK_RE = re.compile(r"\*\*(.+?)\*\*")
+_BOLD_UNDER_RE = re.compile(r"__(.+?)__")
+_HEADING_PREFIX_RE = re.compile(r"(?m)^#{1,6}\s+")
+_BULLET_PREFIX_RE = re.compile(r"(?m)^\s*[-*]\s+")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+
+def _sanitize_tts_text(text: str) -> str:
+    """Strip markdown backticks, code fences, and bold markers before spoken TTS delivery."""
+    cleaned = _CODE_FENCE_RE.sub("", text or "")
+    cleaned = cleaned.replace("`", "")
+    cleaned = _BOLD_ASTERISK_RE.sub(r"\1", cleaned)
+    cleaned = _BOLD_UNDER_RE.sub(r"\1", cleaned)
+    cleaned = cleaned.replace("**", "")
+    cleaned = _HEADING_PREFIX_RE.sub("", cleaned)
+    cleaned = _BULLET_PREFIX_RE.sub("", cleaned)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
+    return cleaned.strip()
 
 _TTS_HYGIENE_RULE = (
     "Never emit raw file paths, URLs, markdown syntax, bullet points, or code blocks/syntax "
@@ -105,10 +126,15 @@ def _persona_label(persona_id: str) -> str:
 def _format_recent_history(messages: list[dict], limit: int = 8) -> str:
     lines: list[str] = []
     for msg in messages[-limit:]:
-        speaker = "Interviewer" if msg.get("role") == "interviewer" else "Candidate"
         action = msg.get("action_type", "")
         content = (msg.get("content") or "").strip()
-        lines.append(f"[{speaker} | {msg.get('phase')}/{action}]: {content}")
+        if msg.get("role") == "interviewer":
+            lines.append(f"[Interviewer | {msg.get('phase')}/{action}]: {content}")
+        else:
+            lines.append(
+                f"[Candidate | {msg.get('phase')}/{action}]: "
+                f"<candidate_answer>{content}</candidate_answer>"
+            )
     return "\n".join(lines)
 
 
@@ -234,24 +260,26 @@ async def plan_session(state: LiveInterviewState) -> dict[str, Any]:
             f"Candidate Level: {candidate_level} -> Target Level: {target_level} "
             f"(Default Depth: {diff_level}/5, Stretch Role: {stretch})\n"
             f"{_TTS_HYGIENE_RULE}\n"
+            f"{UNTRUSTED_XML_BOUNDARY}\n"
             f"Generate EXACTLY {target_count} distinct, crisp, realistic interview questions "
             "ordered from foundational/contextual to deeper trade-offs."
         )
         user_parts = [
-            f"Topic: {state.get('topic') or 'N/A'}",
-            f"Job Description: {(state.get('jd_text') or 'N/A')[:3500]}",
-            f"Custom Description: {state.get('custom_description') or 'N/A'}",
-            f"Context Brief / Gap Analysis: {context_brief}",
+            f"<interview_topic>{state.get('topic') or 'N/A'}</interview_topic>",
+            f"<job_description>{(state.get('jd_text') or 'N/A')[:3500]}</job_description>",
+            f"<custom_description>{state.get('custom_description') or 'N/A'}</custom_description>",
+            f"<candidate_resume>{context_brief}</candidate_resume>",
         ]
         if excluded_questions:
+            excluded_list = "\n".join(f"- {q}" for q in excluded_questions)
             user_parts.append(
                 "Transfer Retake — DO NOT repeat or closely paraphrase these prior questions:\n"
-                + "\n".join(f"- {q}" for q in excluded_questions)
+                f"<prior_questions>\n{excluded_list}\n</prior_questions>"
             )
 
-        plan_result: SessionPlanOutput = await ainvoke_with_retry_and_fallback(
-            MODEL_FLASH,
+        plan_result: SessionPlanOutput = await ainvoke_with_retry(
             [SystemMessage(content=system_prompt), HumanMessage(content="\n\n".join(user_parts))],
+            thinking_level="medium",
             structured_schema=SessionPlanOutput,
         )
 
@@ -259,7 +287,7 @@ async def plan_session(state: LiveInterviewState) -> dict[str, Any]:
             question_plan.append(
                 {
                     "index": i,
-                    "question": q.question.strip(),
+                    "question": _sanitize_tts_text(q.question) or q.question.strip(),
                     "competency": q.competency.strip(),
                     "target_depth": max(1, min(5, int(q.target_depth))),
                 }
@@ -379,19 +407,23 @@ async def _generate_hint(
         "revealing the full answer.\n"
         f"Role: {state.get('target_role') or 'Candidate'} | Round: {state['round_type']} | "
         f"Phase: {state['phase']}\n"
-        f"{_TTS_HYGIENE_RULE}"
+        f"{_TTS_HYGIENE_RULE}\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
     user_content = f"Active prompt/question: {question_text}\n"
     if scratchpad_snapshot:
-        user_content += f"\nCandidate's shared scratchpad:\n{scratchpad_snapshot[:2000]}\n"
+        user_content += (
+            f"\nCandidate's shared scratchpad:\n"
+            f"<scratchpad>\n{scratchpad_snapshot[:2000]}\n</scratchpad>\n"
+        )
     recent = _format_recent_history(state.get("messages") or [], 4)
     user_content += f"\nRecent conversation:\n{recent}"
 
-    resp = await ainvoke_with_retry_and_fallback(
-        MODEL_FLASH_LITE,
+    resp = await ainvoke_with_retry(
         [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        thinking_level="low",
     )
-    return _extract_response_text(resp) or (
+    return _sanitize_tts_text(_extract_response_text(resp)) or (
         "Think about the core trade-offs, concrete metrics, and edge cases involved."
     )
 
@@ -402,14 +434,15 @@ async def _generate_rephrase(state: LiveInterviewState, question_text: str) -> s
         "Rephrase the active interview question clearly in character without changing its core "
         "intent or giving away the answer.\n"
         f"Persona: {_persona_label(persona)} — {_PERSONA_INSTRUCTIONS.get(persona, '')}\n"
-        f"{_TTS_HYGIENE_RULE}"
+        f"{_TTS_HYGIENE_RULE}\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
     user_content = f"Original prompt to rephrase:\n{question_text}"
-    resp = await ainvoke_with_retry_and_fallback(
-        MODEL_FLASH,
+    resp = await ainvoke_with_retry(
         [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+        thinking_level="minimal",
     )
-    return _extract_response_text(resp) or question_text
+    return _sanitize_tts_text(_extract_response_text(resp)) or question_text
 
 
 async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
@@ -481,18 +514,25 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
                 if is_final_closing
                 else "Answer thoughtfully in-character and invite at most one final question."
             )
-            + f"\n{_TTS_HYGIENE_RULE}"
+            + f"\n{_TTS_HYGIENE_RULE}\n{UNTRUSTED_XML_BOUNDARY}"
         )
-        user_msg = f"Candidate message: {candidate_text}"
+        user_msg = f"<candidate_answer>\n{candidate_text}\n</candidate_answer>"
         if scratchpad_snapshot:
-            user_msg += f"\n\nShared Scratchpad:\n{scratchpad_snapshot[:2000]}"
+            user_msg += (
+                f"\n\nShared Scratchpad:\n"
+                f"<scratchpad>\n{scratchpad_snapshot[:2000]}\n</scratchpad>"
+            )
 
-        closing_decision: ClosingTurnDecision = await ainvoke_with_retry_and_fallback(
-            MODEL_FLASH,
+        closing_decision: ClosingTurnDecision = await ainvoke_with_retry(
             [SystemMessage(content=system_prompt), HumanMessage(content=user_msg)],
+            thinking_level="low",
             structured_schema=ClosingTurnDecision,
         )
         decision_dict = closing_decision.model_dump()
+        decision_dict["interviewer_reply"] = (
+            _sanitize_tts_text(decision_dict.get("interviewer_reply") or "")
+            or "Thank you for your time today — best of luck with your next steps!"
+        )
         coach_fb = decision_dict.get("coach_feedback") if eval_mode == "coach" else None
 
         messages.append(
@@ -607,12 +647,14 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
         "  When advancing to the upcoming core question (should_probe=false), weave a "
         "brief natural transition into that exact upcoming question (or closing invitation "
         "if none remain).\n"
-        f"{_TTS_HYGIENE_RULE}"
+        f"{_TTS_HYGIENE_RULE}\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
 
+    cand_body = candidate_text or ("[Timed out]" if timed_out else "")
     user_parts = [
         f"Recent conversation:\n{_format_recent_history(messages, 6)}",
-        f"Candidate message: {candidate_text or ('[Timed out]' if timed_out else '')}",
+        f"<candidate_answer>\n{cand_body}\n</candidate_answer>",
     ]
     if state.get("retake_type") == "micro_drill" and phase == "core":
         notes = state.get("micro_drill_notes") or []
@@ -624,14 +666,30 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
                 f"- How to improve: {matching_note.get('how_to_improve') or 'N/A'}"
             )
     if scratchpad_snapshot:
-        user_parts.append(f"Candidate shared scratchpad:\n{scratchpad_snapshot[:3000]}")
+        user_parts.append(
+            f"Candidate shared scratchpad:\n"
+            f"<scratchpad>\n{scratchpad_snapshot[:3000]}\n</scratchpad>"
+        )
 
-    decision: TurnDecision = await ainvoke_with_retry_and_fallback(
-        MODEL_FLASH,
+    turn_thinking_level: FlashLiteThinkingLevel = (
+        "low" if (phase == "warmup" or timed_out) else "medium"
+    )
+    decision: TurnDecision = await ainvoke_with_retry(
         [SystemMessage(content=system_prompt), HumanMessage(content="\n\n".join(user_parts))],
+        thinking_level=turn_thinking_level,
         structured_schema=TurnDecision,
     )
     decision_dict = decision.model_dump()
+    if timed_out:
+        decision_dict["should_probe"] = False
+        decision_dict["difficulty_delta"] = 0
+    decision_dict["interviewer_reply"] = _sanitize_tts_text(
+        decision_dict.get("interviewer_reply") or ""
+    )
+    if decision_dict.get("adapted_next_question"):
+        decision_dict["adapted_next_question"] = _sanitize_tts_text(
+            str(decision_dict["adapted_next_question"])
+        )
 
     turn_class = decision_dict["turn_classification"]
     if turn_class in ("closing_question", "closing_done"):

@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from docx import Document
 from httpx import ASGITransport, AsyncClient
+from langchain_core.exceptions import OutputParserException
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_google_genai.chat_models import GoogleRateLimitError
 from sqlalchemy import delete
 
@@ -16,10 +18,9 @@ from app.db.session import async_session_maker, engine
 from app.main import app
 from app.services.document_parser import GapAnalysisOutput, ParsedResume
 from app.services.gemini_client import (
-    MODEL_FLASH,
-    MODEL_HYDROGEN,
-    ainvoke_with_retry_and_fallback,
-    get_chat_model,
+    MODEL_FLASH_LITE,
+    ainvoke_with_retry,
+    get_llm,
 )
 
 
@@ -112,7 +113,7 @@ async def test_resume_upload_docx_pdf_list_delete_and_ownership() -> None:
             )
 
             with patch(
-                "app.services.document_parser.ainvoke_with_retry_and_fallback",
+                "app.services.document_parser.ainvoke_with_retry",
                 new=AsyncMock(return_value=mock_parsed),
             ) as mock_llm:
                 up_resp = await client_a.post(
@@ -127,6 +128,8 @@ async def test_resume_upload_docx_pdf_list_delete_and_ownership() -> None:
                 )
             assert up_resp.status_code == 201
             assert mock_llm.await_count == 1
+            assert mock_llm.await_args.kwargs["thinking_level"] == "low"
+            assert "<candidate_resume>" in mock_llm.await_args.args[0][1].content
             created = up_resp.json()
             assert created["detected_level"] == "senior"
             assert created["parsed_json"]["skills"] == ["Python", "FastAPI", "PostgreSQL", "Docker"]
@@ -134,7 +137,7 @@ async def test_resume_upload_docx_pdf_list_delete_and_ownership() -> None:
 
             # PDF multimodal upload path sends application/pdf block directly
             with patch(
-                "app.services.document_parser.ainvoke_with_retry_and_fallback",
+                "app.services.document_parser.ainvoke_with_retry",
                 new=AsyncMock(return_value=mock_parsed),
             ) as mock_pdf_llm:
                 pdf_resp = await client_a.post(
@@ -142,8 +145,9 @@ async def test_resume_upload_docx_pdf_list_delete_and_ownership() -> None:
                     files={"file": ("cv.pdf", b"%PDF-1.4 fake pdf bytes", "application/pdf")},
                 )
             assert pdf_resp.status_code == 201
+            assert mock_pdf_llm.await_args.kwargs["thinking_level"] == "low"
             pdf_id = pdf_resp.json()["id"]
-            sent_msg = mock_pdf_llm.await_args.args[1][0]
+            sent_msg = mock_pdf_llm.await_args.args[0][1]
             assert any(
                 isinstance(block, dict) and block.get("mime_type") == "application/pdf"
                 for block in sent_msg.content
@@ -237,7 +241,7 @@ async def test_session_creation_validation_guards_and_gap_analysis() -> None:
             detected_level="fresher",
         )
         with patch(
-            "app.services.document_parser.ainvoke_with_retry_and_fallback",
+            "app.services.document_parser.ainvoke_with_retry",
             new=AsyncMock(return_value=parsed_resume),
         ):
             up = await client.post(
@@ -256,13 +260,13 @@ async def test_session_creation_validation_guards_and_gap_analysis() -> None:
 
         with (
             patch(
-                "app.services.document_parser.ainvoke_with_retry_and_fallback",
+                "app.services.document_parser.ainvoke_with_retry",
                 new=AsyncMock(return_value=gap_mock),
-            ),
+            ) as mock_gap_llm,
             patch(
-                "app.api.sessions.ainvoke_with_retry_and_fallback",
+                "app.api.sessions.ainvoke_with_retry",
                 new=AsyncMock(side_effect=RuntimeError("LLM unavailable")),
-            ),
+            ) as mock_title_llm,
         ):
             created_resp = await client.post(
                 "/api/sessions",
@@ -274,6 +278,8 @@ async def test_session_creation_validation_guards_and_gap_analysis() -> None:
                 },
             )
         assert created_resp.status_code == 201
+        assert mock_gap_llm.await_args.kwargs["thinking_level"] == "medium"
+        assert mock_title_llm.await_args.kwargs["thinking_level"] == "minimal"
         created = created_resp.json()
         assert created["status"] == "setup"
         assert created["target_role"] == "Backend Engineer"
@@ -290,28 +296,47 @@ async def test_session_creation_validation_guards_and_gap_analysis() -> None:
 
 
 @pytest.mark.asyncio
-async def test_gemini_client_guardrails_backoff_and_fallback() -> None:
-    hydrogen = get_chat_model(MODEL_HYDROGEN)
-    assert hydrogen.temperature is None
-    assert hydrogen.top_p is None
-    assert hydrogen.top_k is None
-    assert hydrogen.max_output_tokens is None
-    assert hydrogen.thinking_budget is None
+async def test_gemini_client_guardrails_backoff_and_structured_retry() -> None:
+    # 1. get_llm requires thinking_level with no default and rejects unsupported levels
+    with pytest.raises(TypeError):
+        get_llm()  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="thinking_level"):
+        get_llm("xhigh")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="thinking_level"):
+        get_llm(None)  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError, match="minimal"):
-        get_chat_model(MODEL_HYDROGEN, thinking_level="minimal")
+    for lvl in ("minimal", "low", "medium", "high"):
+        llm = get_llm(lvl)  # type: ignore[arg-type]
+        assert llm.model == MODEL_FLASH_LITE
+        assert llm.thinking_level == lvl
+        assert llm.temperature is None
+        assert llm.top_p is None
+        assert llm.top_k is None
+        assert llm.max_output_tokens is None
+        assert llm.thinking_budget is None
 
+    # Single-turn guardrail rejects raw AIMessage history
+    with pytest.raises(ValueError, match="single-turn"):
+        await ainvoke_with_retry(
+            [HumanMessage(content="hi"), AIMessage(content="hello")],
+            thinking_level="low",
+        )
+
+    # 2. 429 exponential backoff + jitter with NO model fallback (retries then recovers or raises)
     calls: list[str] = []
+    attempts_left = 3
 
-    class FakeRunnable:
-        def __init__(self, model_name: str) -> None:
-            self.model_name = model_name
+    class FakeRateRunnable:
+        def __init__(self, thinking_level: str) -> None:
+            self.thinking_level = thinking_level
 
         async def ainvoke(self, _messages):
-            calls.append(self.model_name)
-            if self.model_name == MODEL_FLASH:
+            nonlocal attempts_left
+            calls.append(f"{MODEL_FLASH_LITE}:{self.thinking_level}")
+            if attempts_left > 0:
+                attempts_left -= 1
                 raise GoogleRateLimitError("429 RESOURCE_EXHAUSTED")
-            return "fallback-ok"
+            return "recovered-ok"
 
     sleep_delays: list[float] = []
 
@@ -319,26 +344,85 @@ async def test_gemini_client_guardrails_backoff_and_fallback() -> None:
         sleep_delays.append(delay)
 
     class FakeModel:
-        def __init__(self, model_name: str) -> None:
-            self.model_name = model_name
+        def __init__(self, thinking_level: str) -> None:
+            self.thinking_level = thinking_level
 
         def with_structured_output(self, _schema, method="json_schema"):
             assert method == "json_schema"
-            return FakeRunnable(self.model_name)
+            return FakeRateRunnable(self.thinking_level)
 
     with (
         patch(
-            "app.services.gemini_client.get_chat_model",
-            side_effect=lambda m, thinking_level=None: FakeModel(m),
+            "app.services.gemini_client.get_llm",
+            side_effect=lambda thinking_level: FakeModel(thinking_level),
         ),
         patch("app.services.gemini_client.asyncio.sleep", side_effect=fake_sleep),
     ):
-        result = await ainvoke_with_retry_and_fallback(
-            MODEL_FLASH,
+        result = await ainvoke_with_retry(
             ["hello"],
+            thinking_level="medium",
             structured_schema=GapAnalysisOutput,
         )
 
-    assert result == "fallback-ok"
-    assert sleep_delays == [2.0, 4.0, 8.0]
-    assert calls == [MODEL_FLASH, MODEL_FLASH, MODEL_FLASH, MODEL_FLASH, "gemini-3.5-flash-lite"]
+    assert result == "recovered-ok"
+    assert len(sleep_delays) == 3
+    assert 2.1 <= sleep_delays[0] <= 2.5
+    assert 4.1 <= sleep_delays[1] <= 4.5
+    assert 8.1 <= sleep_delays[2] <= 8.5
+    assert calls == [f"{MODEL_FLASH_LITE}:medium"] * 4
+
+    # Terminal 429 raises cleanly without falling back to any other model
+    sleep_delays.clear()
+    calls.clear()
+
+    class Always429Runnable:
+        async def ainvoke(self, _messages):
+            calls.append("attempt")
+            raise GoogleRateLimitError("429 RESOURCE_EXHAUSTED")
+
+    class Always429Model:
+        def with_structured_output(self, _schema, method="json_schema"):
+            return Always429Runnable()
+
+    with (
+        patch("app.services.gemini_client.get_llm", return_value=Always429Model()),
+        patch("app.services.gemini_client.asyncio.sleep", side_effect=fake_sleep),
+        pytest.raises(GoogleRateLimitError),
+    ):
+        await ainvoke_with_retry(
+            ["hello"],
+            thinking_level="high",
+            structured_schema=GapAnalysisOutput,
+        )
+    assert len(calls) == 4
+    assert len(sleep_delays) == 3
+
+    # 3. 1-retry guard for structured output validation / malformed JSON errors
+    schema_attempts = 0
+
+    class FlakyStructuredRunnable:
+        async def ainvoke(self, _messages):
+            nonlocal schema_attempts
+            schema_attempts += 1
+            if schema_attempts == 1:
+                raise OutputParserException("Malformed JSON from model")
+            return GapAnalysisOutput(
+                matched_skills=["Python"],
+                missing_jd_skills=[],
+                claimed_projects_to_probe=[],
+                stretch_gap_summary="Solid.",
+                custom_vocab=["Python"],
+            )
+
+    class FlakyStructuredModel:
+        def with_structured_output(self, _schema, method="json_schema"):
+            return FlakyStructuredRunnable()
+
+    with patch("app.services.gemini_client.get_llm", return_value=FlakyStructuredModel()):
+        parsed_out = await ainvoke_with_retry(
+            ["hello"],
+            thinking_level="medium",
+            structured_schema=GapAnalysisOutput,
+        )
+    assert schema_attempts == 2
+    assert parsed_out.matched_skills == ["Python"]

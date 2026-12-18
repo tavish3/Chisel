@@ -16,7 +16,7 @@ from app.schemas.story_bank import (
     StoryUpdateRequest,
     _clean_tags,
 )
-from app.services.gemini_client import MODEL_FLASH_LITE, ainvoke_with_retry_and_fallback
+from app.services.gemini_client import UNTRUSTED_XML_BOUNDARY, ainvoke_with_retry
 
 router = APIRouter(prefix="/stories", tags=["stories"])
 
@@ -125,20 +125,21 @@ async def create_story(
         "3. In tags, return 3-6 lowercase hyphenated tags covering BOTH behavioral themes "
         "(e.g. ownership, conflict, leadership, ambiguity, failure, scalability) AND question "
         "archetypes this story answers (e.g. tell-me-about-a-time, cross-team-conflict, "
-        "system-tradeoff, tight-deadline)."
+        "system-tradeoff, tight-deadline).\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
     )
     user_content = (
         f"Target Role: {session.target_role} | Round Type: {session.round_type}\n"
         f"Prompt / Question: {question_prompt}\n"
-        f"Candidate Response:\n{transcript}"
+        f"Candidate Response:\n<candidate_answer>\n{transcript}\n</candidate_answer>"
     )
     if scratchpad:
-        user_content += f"\n\nShared Scratchpad:\n{scratchpad[:2000]}"
+        user_content += f"\n\nShared Scratchpad:\n<scratchpad>\n{scratchpad[:2000]}\n</scratchpad>"
 
     try:
-        auto_star: AutoStarStoryOutput = await ainvoke_with_retry_and_fallback(
-            MODEL_FLASH_LITE,
+        auto_star: AutoStarStoryOutput = await ainvoke_with_retry(
             [SystemMessage(content=system_prompt), HumanMessage(content=user_content)],
+            thinking_level="low",
             structured_schema=AutoStarStoryOutput,
         )
     except Exception as exc:

@@ -292,7 +292,7 @@ export function SetupPage({ user }: PageProps) {
                     />
                     <p className="text-xs text-[var(--ink-secondary)]">
                       {uploadMutation.isPending
-                        ? "Parsing resume with Gemini 3.8 Flash..."
+                        ? "Parsing resume with Gemini 3.5 Flash-Lite..."
                         : "Drop a PDF or DOCX resume here, or browse from disk."}
                     </p>
                     <Button

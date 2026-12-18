@@ -38,10 +38,8 @@ from app.graphs.post_interview.graph import run_post_interview_evaluation
 from app.main import app
 from app.schemas.report import RedFlagsResult
 from app.services.gemini_client import (
-    MODEL_FLASH,
     MODEL_FLASH_LITE,
-    MODEL_HYDROGEN,
-    ainvoke_with_retry_and_fallback,
+    ainvoke_with_retry,
 )
 from app.services.stt_service import MODEL_TRANSCRIBE, transcribe_live
 from app.services.tts_service import MODEL_TTS_FALLBACK, MODEL_TTS_PRIMARY, synthesize_speech
@@ -365,36 +363,36 @@ async def test_seed_demo_idempotency_reports_audio_cues_and_range_206() -> None:
 
 
 @pytest.mark.asyncio
-async def test_429_backoff_and_fallbacks_for_live_post_and_tts() -> None:
-    # 1. Live Flash -> Flash-Lite (2s, 4s, 8s) and Hydrogen -> Flash (2s, 4s, 8s)
+async def test_429_backoff_resilience_for_flash_lite_and_tts_fallback() -> None:
+    # 1. Core LLM Flash-Lite 429 exponential backoff + jitter (2s/4s/8s) with no model fallback
     class FakeRunnable:
-        def __init__(self, model_name: str, thinking_level: str | None) -> None:
-            self.model_name = model_name
+        def __init__(self, thinking_level: str) -> None:
             self.thinking_level = thinking_level
 
         async def ainvoke(self, _messages):
-            recorded_calls.append((self.model_name, self.thinking_level))
-            if self.model_name in fail_models:
+            nonlocal failures_left
+            recorded_calls.append((MODEL_FLASH_LITE, self.thinking_level))
+            if failures_left > 0:
+                failures_left -= 1
                 raise GoogleRateLimitError("429 RESOURCE_EXHAUSTED")
             return success_payload
 
     class FakeModel:
-        def __init__(self, model_name: str, thinking_level: str | None = None) -> None:
-            self.model_name = model_name
+        def __init__(self, thinking_level: str) -> None:
             self.thinking_level = thinking_level
 
         def with_structured_output(self, _schema, method="json_schema"):
             assert method == "json_schema"
-            return FakeRunnable(self.model_name, self.thinking_level)
+            return FakeRunnable(self.thinking_level)
 
     sleep_delays: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
         sleep_delays.append(delay)
 
-    # Case A: Live turn gemini-3.8-flash -> gemini-3.5-flash-lite
-    recorded_calls: list[tuple[str, str | None]] = []
-    fail_models = {MODEL_FLASH}
+    # Case A: Live turn planning (medium) retries 3 times with jittered 2s/4s/8s then recovers
+    recorded_calls: list[tuple[str, str]] = []
+    failures_left = 3
     success_payload = SessionPlanOutput(
         questions=[
             PlannedQuestion(question="Explain CAP theorem.", competency="Arch", target_depth=3)
@@ -402,54 +400,47 @@ async def test_429_backoff_and_fallbacks_for_live_post_and_tts() -> None:
     )
     with (
         patch(
-            "app.services.gemini_client.get_chat_model",
-            side_effect=lambda m, thinking_level=None: FakeModel(m, thinking_level),
+            "app.services.gemini_client.get_llm",
+            side_effect=lambda thinking_level: FakeModel(thinking_level),
         ),
         patch("app.services.gemini_client.asyncio.sleep", side_effect=fake_sleep),
     ):
-        plan_res = await ainvoke_with_retry_and_fallback(
-            MODEL_FLASH,
+        plan_res = await ainvoke_with_retry(
             ["plan"],
+            thinking_level="medium",
             structured_schema=SessionPlanOutput,
         )
     assert isinstance(plan_res, SessionPlanOutput)
-    assert sleep_delays == [2.0, 4.0, 8.0]
-    assert recorded_calls == [
-        (MODEL_FLASH, None),
-        (MODEL_FLASH, None),
-        (MODEL_FLASH, None),
-        (MODEL_FLASH, None),
-        (MODEL_FLASH_LITE, None),
-    ]
+    assert len(sleep_delays) == 3
+    assert 2.1 <= sleep_delays[0] <= 2.5
+    assert 4.1 <= sleep_delays[1] <= 4.5
+    assert 8.1 <= sleep_delays[2] <= 8.5
+    assert recorded_calls == [(MODEL_FLASH_LITE, "medium")] * 4
 
-    # Case B: Post-interview gemini-4-hydrogen -> gemini-3.8-flash (clears thinking_level)
+    # Case B: Post-interview grading (high + Semaphore) exhausts 429s cleanly with NO fallback
     sleep_delays.clear()
     recorded_calls.clear()
-    fail_models = {MODEL_HYDROGEN}
+    failures_left = 10
     success_payload = RedFlagsResult(red_flags=[])
     with (
         patch(
-            "app.services.gemini_client.get_chat_model",
-            side_effect=lambda m, thinking_level=None: FakeModel(m, thinking_level),
+            "app.services.gemini_client.get_llm",
+            side_effect=lambda thinking_level: FakeModel(thinking_level),
         ),
         patch("app.services.gemini_client.asyncio.sleep", side_effect=fake_sleep),
+        pytest.raises(GoogleRateLimitError),
     ):
-        rf_res = await ainvoke_with_retry_and_fallback(
-            MODEL_HYDROGEN,
+        await ainvoke_with_retry(
             ["scan"],
-            structured_schema=RedFlagsResult,
             thinking_level="high",
+            structured_schema=RedFlagsResult,
             use_semaphore=True,
         )
-    assert isinstance(rf_res, RedFlagsResult)
-    assert sleep_delays == [2.0, 4.0, 8.0]
-    assert recorded_calls == [
-        (MODEL_HYDROGEN, "high"),
-        (MODEL_HYDROGEN, "high"),
-        (MODEL_HYDROGEN, "high"),
-        (MODEL_HYDROGEN, "high"),
-        (MODEL_FLASH, None),
-    ]
+    assert len(sleep_delays) == 3
+    assert 2.1 <= sleep_delays[0] <= 2.5
+    assert 4.1 <= sleep_delays[1] <= 4.5
+    assert 8.1 <= sleep_delays[2] <= 8.5
+    assert recorded_calls == [(MODEL_FLASH_LITE, "high")] * 4
 
     # 2. TTS 429 on gemini-3.8-flash-tts -> gemini-3.8-flash-lite-tts -> None (tts_fallback)
     tts_sleep: list[float] = []
@@ -537,7 +528,7 @@ async def test_stt_429_retry_cleanup_and_voice_sse_tts_fallback(tmp_path) -> Non
     # 2. Voice /start and /turn emit tts_fallback cleanly when both TTS models 429
     async with _live_client_with_checkpointer() as (client, _uid, created_ids):
         with patch(
-            "app.api.sessions.ainvoke_with_retry_and_fallback",
+            "app.api.sessions.ainvoke_with_retry",
             new=AsyncMock(side_effect=RuntimeError("skip titling")),
         ):
             create_resp = await client.post(
@@ -585,7 +576,7 @@ async def test_stt_429_retry_cleanup_and_voice_sse_tts_fallback(tmp_path) -> Non
 
         with (
             patch(
-                "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+                "app.graphs.live_interview.nodes.ainvoke_with_retry",
                 new=AsyncMock(return_value=plan),
             ),
             patch("app.services.tts_service.create_tts_client", return_value=Always429TtsClient()),
@@ -612,7 +603,7 @@ async def test_stt_429_retry_cleanup_and_voice_sse_tts_fallback(tmp_path) -> Non
             await db.commit()
 
         with patch(
-            "app.graphs.post_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.post_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(side_effect=RuntimeError("Fatal grading failure")),
         ):
             await run_post_interview_evaluation(uuid.UUID(sid), ended_early=False)

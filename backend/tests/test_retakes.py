@@ -32,7 +32,7 @@ from app.schemas.report import (
     SynthesisResult,
     TranscriptAnnotationsResult,
 )
-from app.services.gemini_client import MODEL_HYDROGEN
+from app.services.gemini_client import MODEL_FLASH_LITE
 
 
 @pytest.fixture(autouse=True)
@@ -350,7 +350,7 @@ async def test_retake_start_plan_session_and_retake_comparison_eval() -> None:
         created_ids.append(polish_id)
 
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(),
         ) as mock_live_llm:
             start_polish = await client_a.post(f"/api/sessions/{polish_id}/start")
@@ -390,13 +390,13 @@ async def test_retake_start_plan_session_and_retake_comparison_eval() -> None:
             ]
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=mock_transfer_plan),
         ) as mock_transfer_llm:
             start_transfer = await client_a.post(f"/api/sessions/{transfer_id}/start")
             assert start_transfer.status_code == 200
             assert mock_transfer_llm.await_count == 1
-            sent_human = mock_transfer_llm.await_args.args[1][1].content
+            sent_human = mock_transfer_llm.await_args.args[0][1].content
             assert "Core question 1 about distributed systems?" in sent_human
 
         # 3. Micro-drill start loads selected question [1] + prior whats_missing notes
@@ -423,7 +423,7 @@ async def test_retake_start_plan_session_and_retake_comparison_eval() -> None:
             interviewer_reply="That wraps up our core questions. What questions do you have?",
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=mock_turn_decision),
         ) as mock_eval_turn:
             turn_resp = await client_a.post(
@@ -437,9 +437,9 @@ async def test_retake_start_plan_session_and_retake_comparison_eval() -> None:
                 },
             )
             assert turn_resp.status_code == 200
-            assert "Missing failover metrics on Q2." in mock_eval_turn.await_args.args[1][1].content
+            assert "Missing failover metrics on Q2." in mock_eval_turn.await_args.args[0][1].content
 
-        # Mark drill evaluating and run post_interview_evaluation directly with mocked Hydrogen
+        # Mark drill evaluating and run post_interview_evaluation directly with mocked Flash-Lite
         async with async_session_maker() as db:
             drill_row = (
                 await db.execute(
@@ -449,10 +449,10 @@ async def test_retake_start_plan_session_and_retake_comparison_eval() -> None:
             drill_row.status = "evaluating"
             await db.commit()
 
-        hydrogen_models_seen: list[tuple[str, str | None]] = []
+        retake_levels_seen: list[tuple[str, str]] = []
 
         async def _mock_post_llm(
-            model_name, _messages, *, structured_schema=None, thinking_level=None, **_kw
+            _messages, *, thinking_level, structured_schema=None, **_kw
         ):
             if structured_schema is RubricGradingResult:
                 return RubricGradingResult(
@@ -490,7 +490,7 @@ async def test_retake_start_plan_session_and_retake_comparison_eval() -> None:
             if structured_schema is RedFlagsResult:
                 return RedFlagsResult(red_flags=[])
             if structured_schema is RetakeComparisonLLMOutput:
-                hydrogen_models_seen.append((model_name, thinking_level))
+                retake_levels_seen.append((MODEL_FLASH_LITE, thinking_level))
                 return RetakeComparisonLLMOutput(
                     improvements_verified=["Closed failover metric gap with 180ms p99 SLA."],
                     remaining_gaps=["Quorum split-brain recovery details."],
@@ -512,12 +512,12 @@ async def test_retake_start_plan_session_and_retake_comparison_eval() -> None:
             raise AssertionError(f"Unexpected schema {structured_schema}")
 
         with patch(
-            "app.graphs.post_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.post_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(side_effect=_mock_post_llm),
         ):
             await run_post_interview_evaluation(uuid.UUID(drill_id), ended_early=False)
 
-        assert hydrogen_models_seen == [(MODEL_HYDROGEN, "high")]
+        assert retake_levels_seen == [(MODEL_FLASH_LITE, "high")]
         finished_drill = (await client_a.get(f"/api/sessions/{drill_id}")).json()
         assert finished_drill["status"] == "completed"
         assert finished_drill["overall_score"] == 85
@@ -589,7 +589,7 @@ async def test_archive_filters_and_full_cascade_delete() -> None:
             ]
         )
         with patch(
-            "app.graphs.live_interview.nodes.ainvoke_with_retry_and_fallback",
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
             new=AsyncMock(return_value=mock_plan),
         ):
             assert (await client_a.post(f"/api/sessions/{del_id}/start")).status_code == 200

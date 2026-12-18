@@ -11,7 +11,6 @@ from app.db.models import InterviewSession, SessionTurn, StudyChecklistItem, Use
 from app.db.session import async_session_maker, engine
 from app.main import app
 from app.schemas.story_bank import AutoStarStoryOutput
-from app.services.gemini_client import MODEL_FLASH_LITE
 
 
 @pytest.fixture(autouse=True)
@@ -184,21 +183,22 @@ async def test_story_bank_crud_auto_star_tag_filter_and_ownership() -> None:
             tags=["ownership", "scalability", "tell-me-about-a-time"],
         )
         with patch(
-            "app.api.stories.ainvoke_with_retry_and_fallback",
+            "app.api.stories.ainvoke_with_retry",
             new=AsyncMock(return_value=mock_star),
         ) as mock_llm:
             auto_resp = await client_a.post(
                 "/api/stories", json={"source_turn_id": str(turn_a_id)}
             )
         assert auto_resp.status_code == 201
-        assert mock_llm.await_args.args[0] == MODEL_FLASH_LITE
+        assert mock_llm.await_args.kwargs["thinking_level"] == "low"
+        assert "<candidate_answer>" in mock_llm.await_args.args[0][1].content
         auto_data = auto_resp.json()
         assert auto_data["source_turn_id"] == str(turn_a_id)
         assert "ownership" in auto_data["tags"]
 
         # Duplicate capture of same source_turn_id -> 409 without re-invoking LLM
         with patch(
-            "app.api.stories.ainvoke_with_retry_and_fallback",
+            "app.api.stories.ainvoke_with_retry",
             new=AsyncMock(),
         ) as mock_dup_llm:
             dup_resp = await client_a.post(

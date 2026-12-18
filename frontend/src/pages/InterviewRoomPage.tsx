@@ -680,6 +680,9 @@ export function InterviewRoomPage({ user }: PageProps) {
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to submit turn.");
+      if (actionType === "answer" && textValue) {
+        setDraft((prev) => prev || textValue);
+      }
       try {
         const synced = await sessionsApi.get(id);
         initFromSession(synced);

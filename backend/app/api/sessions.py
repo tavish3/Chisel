@@ -18,7 +18,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Command
 from pydantic import BaseModel
 from sqlalchemy import func, select
@@ -49,7 +49,11 @@ from app.schemas.session import (
 )
 from app.schemas.turn import TurnActionType, TurnResumePayload
 from app.services.document_parser import build_gap_analysis
-from app.services.gemini_client import MODEL_FLASH_LITE, ainvoke_with_retry_and_fallback
+from app.services.gemini_client import (
+    UNTRUSTED_XML_BOUNDARY,
+    ainvoke_with_retry,
+    is_rate_limit_error,
+)
 from app.services.presets import (
     PRESET_BY_ID,
     ROUND_CONFIGS,
@@ -113,22 +117,25 @@ async def _generate_title_and_role(
 ) -> tuple[str, str]:
     fallback_role, fallback_title = _deterministic_role_and_title(preset_id, topic, round_type)
     preset = PRESET_BY_ID.get(preset_id) if preset_id else None
-    prompt = (
+    system_prompt = (
         "Extract a clean canonical target_role (2-4 words, e.g. 'Backend Engineer', "
         "'Product Manager', 'Full-Stack Engineer') and a concise interview session title "
         "(under 60 chars).\n"
+        f"{UNTRUSTED_XML_BOUNDARY}"
+    )
+    prompt = (
         f"Round Type: {round_type}\n"
         f"Preset: {preset.name if preset else 'None'} (default role: "
         f"{preset.default_role if preset else 'None'})\n"
-        f"Topic: {topic or 'None'}\n"
-        f"Custom Description: {custom_description or 'None'}\n"
-        f"JD snippet: {(jd_text or '')[:1200]}\n"
-        f"Resume summary: {(resume_json or {}).get('summary', '')[:500]}"
+        f"<interview_topic>{topic or 'None'}</interview_topic>\n"
+        f"<custom_description>{custom_description or 'None'}</custom_description>\n"
+        f"<job_description>{(jd_text or '')[:1200]}</job_description>\n"
+        f"<candidate_resume>{(resume_json or {}).get('summary', '')[:500]}</candidate_resume>"
     )
     try:
-        out: _TitleAndRoleOutput = await ainvoke_with_retry_and_fallback(
-            MODEL_FLASH_LITE,
-            [HumanMessage(content=prompt)],
+        out: _TitleAndRoleOutput = await ainvoke_with_retry(
+            [SystemMessage(content=system_prompt), HumanMessage(content=prompt)],
+            thinking_level="minimal",
             structured_schema=_TitleAndRoleOutput,
         )
         target_role = out.target_role.strip()[:80] or fallback_role
@@ -666,7 +673,36 @@ async def start_session(
                         "parent_attempted_core_questions": parent_attempted,
                         "micro_drill_notes": micro_drill_notes,
                     }
-                    result_state = await graph.ainvoke(initial_state, config=thread_config)
+                    try:
+                        result_state = await graph.ainvoke(initial_state, config=thread_config)
+                    except Exception as exc:
+                        await stream_db.rollback()
+                        rate_limited = is_rate_limit_error(exc)
+                        logger.warning(
+                            "Start session failed before DB commit for %s (rate_limited=%s): %s",
+                            session_id,
+                            rate_limited,
+                            exc,
+                        )
+                        yield ServerSentEvent(
+                            event="error",
+                            data=json.dumps(
+                                {
+                                    "status": 503 if rate_limited else 500,
+                                    "retryable": True,
+                                    "message": (
+                                        "Gemini API rate limit reached while planning your "
+                                        "interview. Please wait a moment and retry."
+                                        if rate_limited
+                                        else (
+                                            "Could not initialize the interview plan. "
+                                            "Please retry."
+                                        )
+                                    ),
+                                }
+                            ),
+                        )
+                        return
 
                 msgs = result_state.get("messages") or []
                 if not msgs:
@@ -824,65 +860,101 @@ async def submit_turn(
                     new_msgs = ckpt_msgs[db_turn_count:]
                 else:
                     effective_payload = dict(base_resume_payload)
-                    if (
-                        sess.modality == "voice"
-                        and action_type == "answer"
-                        and audio_bytes
-                        and len(audio_bytes) > 0
-                    ):
-                        audio_rel_path: str | None = None
-                        duration_sec: float | None = None
-                        try:
-                            audio_rel_path, duration_sec = await storage_provider.save_turn_audio(
-                                sess.id,
-                                db_turn_count,
-                                audio_bytes,
-                                filename=audio_filename,
+                    saved_audio_rel_path: str | None = None
+                    try:
+                        if (
+                            sess.modality == "voice"
+                            and action_type == "answer"
+                            and audio_bytes
+                            and len(audio_bytes) > 0
+                        ):
+                            audio_rel_path: str | None = None
+                            duration_sec: float | None = None
+                            try:
+                                audio_rel_path, duration_sec = (
+                                    await storage_provider.save_turn_audio(
+                                        sess.id,
+                                        db_turn_count,
+                                        audio_bytes,
+                                        filename=audio_filename,
+                                    )
+                                )
+                                saved_audio_rel_path = audio_rel_path
+                            except Exception as exc:
+                                if not timed_out:
+                                    raise
+                                logger.warning(
+                                    "Ignoring unreadable timed-out audio for session %s "
+                                    "turn %d: %s",
+                                    sess.id,
+                                    db_turn_count,
+                                    exc,
+                                )
+
+                            effective_text = cleaned_text
+                            if audio_rel_path is not None:
+                                abs_audio = storage_provider.resolve_path(audio_rel_path)
+                                custom_vocab = (sess.context_brief or {}).get("custom_vocab") or []
+                                pass1_text = await transcribe_live(
+                                    abs_audio, custom_vocab=custom_vocab
+                                )
+                                effective_text = pass1_text or cleaned_text
+
+                            effective_payload["text"] = effective_text
+                            effective_payload["audio_path"] = audio_rel_path
+                            effective_payload["duration_sec"] = duration_sec
+                            yield ServerSentEvent(
+                                event="transcript",
+                                data=json.dumps(
+                                    {
+                                        "turn_index": db_turn_count,
+                                        "text": effective_text,
+                                    }
+                                ),
                             )
-                        except Exception as exc:
-                            if not timed_out:
-                                raise
-                            logger.warning(
-                                "Ignoring unreadable timed-out audio for session %s turn %d: %s",
-                                sess.id,
-                                db_turn_count,
-                                exc,
+                        elif sess.modality == "voice" and action_type == "answer":
+                            yield ServerSentEvent(
+                                event="transcript",
+                                data=json.dumps(
+                                    {
+                                        "turn_index": db_turn_count,
+                                        "text": cleaned_text,
+                                    }
+                                ),
                             )
 
-                        effective_text = cleaned_text
-                        if audio_rel_path is not None:
-                            abs_audio = storage_provider.resolve_path(audio_rel_path)
-                            custom_vocab = (sess.context_brief or {}).get("custom_vocab") or []
-                            pass1_text = await transcribe_live(abs_audio, custom_vocab=custom_vocab)
-                            effective_text = pass1_text or cleaned_text
-
-                        effective_payload["text"] = effective_text
-                        effective_payload["audio_path"] = audio_rel_path
-                        effective_payload["duration_sec"] = duration_sec
+                        result_state = await graph.ainvoke(
+                            Command(resume=effective_payload),
+                            config=thread_config,
+                        )
+                    except Exception as exc:
+                        await stream_db.rollback()
+                        if saved_audio_rel_path is not None:
+                            storage_provider.delete_file(saved_audio_rel_path)
+                        rate_limited = is_rate_limit_error(exc)
+                        logger.warning(
+                            "Live turn aborted before DB mutation for session %s "
+                            "(rate_limited=%s): %s",
+                            session_id,
+                            rate_limited,
+                            exc,
+                        )
                         yield ServerSentEvent(
-                            event="transcript",
+                            event="error",
                             data=json.dumps(
                                 {
-                                    "turn_index": db_turn_count,
-                                    "text": effective_text,
+                                    "status": 503 if rate_limited else 500,
+                                    "retryable": True,
+                                    "message": (
+                                        "Gemini API rate limit reached. Please wait a few seconds "
+                                        "and retry your turn."
+                                        if rate_limited
+                                        else "Temporary interviewer error. Please retry your turn."
+                                    ),
                                 }
                             ),
                         )
-                    elif sess.modality == "voice" and action_type == "answer":
-                        yield ServerSentEvent(
-                            event="transcript",
-                            data=json.dumps(
-                                {
-                                    "turn_index": db_turn_count,
-                                    "text": cleaned_text,
-                                }
-                            ),
-                        )
-
-                    result_state = await graph.ainvoke(
-                        Command(resume=effective_payload),
-                        config=thread_config,
-                    )
+                        return
                     all_msgs = result_state.get("messages") or []
                     new_msgs = all_msgs[db_turn_count:]
 
