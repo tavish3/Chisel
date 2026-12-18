@@ -7,7 +7,8 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     gemini_api_key: str = ""
-    gemini_tts_model: str = "gemini-3.8-flash-tts"
+    rime_api_key: str = ""
+    rime_tts_url: str = "https://mist.api.rime.ai/"
 
     postgres_user: str = "interviewer"
     postgres_password: str = "interviewer_local_pass"

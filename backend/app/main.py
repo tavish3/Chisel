@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.db.models import InterviewSession
 from app.db.session import async_session_maker, engine
 from app.graphs.live_interview.graph import build_live_interview_graph
+from app.services.tts_service import create_tts_http_client
 
 
 async def recover_orphaned_evaluations() -> int:
@@ -46,11 +47,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.checkpointer_pool = pool
     app.state.checkpointer = checkpointer
     app.state.live_interview_graph = build_live_interview_graph(checkpointer=checkpointer)
+    tts_http_client = create_tts_http_client()
+    app.state.tts_http_client = tts_http_client
     await recover_orphaned_evaluations()
 
     try:
         yield
     finally:
+        app.state.tts_http_client = None
+        await tts_http_client.aclose()
         await pool.close()
         await engine.dispose()
 

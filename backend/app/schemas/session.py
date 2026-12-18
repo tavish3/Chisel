@@ -23,8 +23,6 @@ class PersonaOptionSchema(BaseModel):
     id: str
     label: str
     description: str
-    voice_name: str
-    style: str
 
 
 class CompanyStyleOptionSchema(BaseModel):

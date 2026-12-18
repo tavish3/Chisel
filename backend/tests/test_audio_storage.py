@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import math
 import struct
@@ -8,6 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -24,9 +26,12 @@ from app.graphs.live_interview.graph import build_live_interview_graph
 from app.graphs.live_interview.state import PlannedQuestion, SessionPlanOutput, TurnDecision
 from app.main import app
 from app.services.tts_service import (
-    MODEL_TTS_FALLBACK,
-    MODEL_TTS_PRIMARY,
-    get_voice_and_style,
+    DEFAULT_RIME_TTS_URL,
+    TTSSynthesisError,
+    TtsSynthesisResult,
+    chunk_tts_text,
+    create_tts_http_client,
+    get_rime_speaker,
     synthesize_speech,
 )
 
@@ -37,10 +42,13 @@ async def dispose_engine_per_test():
     await engine.dispose()
 
 
-def _make_sine_wav_bytes(duration_sec: float = 1.0, sample_rate: int = 16000) -> bytes:
-    """Create valid PCM WAV audio bytes in memory without external fixtures."""
-    import io
-
+def _make_sine_wav_bytes(
+    duration_sec: float = 1.0,
+    sample_rate: int = 24000,
+    *,
+    placeholder_sizes: bool = False,
+) -> bytes:
+    """Create valid 24kHz mono 16-bit PCM WAV bytes (optionally with streaming 0xFFFFFFFF sizes)."""
     num_samples = int(duration_sec * sample_rate)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -52,7 +60,14 @@ def _make_sine_wav_bytes(duration_sec: float = 1.0, sample_rate: int = 16000) ->
             val = int(8000 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate))
             frames.extend(struct.pack("<h", val))
         wf.writeframes(bytes(frames))
-    return buf.getvalue()
+    raw = bytearray(buf.getvalue())
+    if placeholder_sizes:
+        # Simulate streaming WAV headers with 0xFFFFFFFF RIFF and data chunk sizes
+        raw[4:8] = b"\xff\xff\xff\xff"
+        data_idx = raw.find(b"data")
+        assert data_idx != -1
+        raw[data_idx + 4 : data_idx + 8] = b"\xff\xff\xff\xff"
+    return bytes(raw)
 
 
 async def _make_webm_opus_bytes(tmp_dir: Path, duration_sec: float = 1.0) -> bytes:
@@ -185,87 +200,250 @@ async def test_storage_remux_transcode_ffprobe_and_temp_cleanup(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_tts_persona_mapping_and_429_fallback() -> None:
-    assert get_voice_and_style("friendly_peer") == ("Kore", "warm, encouraging")
-    assert get_voice_and_style("skeptical_hiring_manager") == ("Charon", "direct, mildly skeptical")
-    assert get_voice_and_style("startup_founder") == ("Puck", "crisp, fast-paced")
-    assert get_voice_and_style("bar_raiser") == ("Fenrir", "calm, authoritative")
-    assert get_voice_and_style("bar_raiser", action_type="timeout_transition") == (
-        "Fenrir",
-        "polite, smoothly interjecting",
-    )
+async def test_rime_tts_persona_mapping_chunking_and_resilience(monkeypatch) -> None:
+    assert get_rime_speaker("friendly_peer") == "blossom"
+    assert get_rime_speaker("skeptical_hiring_manager") == "gulch"
+    assert get_rime_speaker("startup_founder") == "ironwood"
+    assert get_rime_speaker("bar_raiser") == "falcon"
+    assert get_rime_speaker("unknown_persona") == "luna"
 
-    sample_wav = _make_sine_wav_bytes(0.2)
-    sample_b64 = base64.b64encode(sample_wav).decode("ascii")
+    monkeypatch.setattr(settings, "rime_api_key", "test-rime-key")
+    monkeypatch.setattr(settings, "rime_tts_url", DEFAULT_RIME_TTS_URL)
 
-    class FakeRateLimitError(Exception):
-        status_code = 429
+    # Empty text skips HTTP cleanly
+    assert await synthesize_speech("   \n ", "friendly_peer") is None
 
-    class FakeAudioOutput:
-        def __init__(self, data: str) -> None:
-            self.data = data
-            self.mime_type = "audio/wav"
+    # 0. Default shared client uses spec timeouts
+    default_client = create_tts_http_client()
+    try:
+        assert default_client.timeout.connect == 5.0
+        assert default_client.timeout.read == 20.0
+        assert default_client.timeout.write == 10.0
+        assert default_client.timeout.pool == 5.0
+    finally:
+        await default_client.aclose()
 
-    class FakeInteraction:
-        def __init__(self, data: str) -> None:
-            self.output_audio = FakeAudioOutput(data)
+    # 1. All 4 personas send exact Rime Mist v3 contract with no speed/bracket overrides
+    short_wav = _make_sine_wav_bytes(0.1, sample_rate=24000)
+    seen_requests: list[dict] = []
 
-    models_called: list[str] = []
+    def mock_personas_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(
+            {
+                "url": str(request.url),
+                "headers": dict(request.headers),
+                "json": json.loads(request.content.decode("utf-8")),
+            }
+        )
+        return httpx.Response(200, content=short_wav)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_personas_handler)) as client:
+        for persona, expected_speaker in (
+            ("friendly_peer", "blossom"),
+            ("skeptical_hiring_manager", "gulch"),
+            ("startup_founder", "ironwood"),
+            ("bar_raiser", "falcon"),
+        ):
+            res = await synthesize_speech(
+                "Walk me through your approach.",
+                persona,
+                action_type="timeout_transition",
+                client=client,
+            )
+            assert res is not None
+            assert res.speaker == expected_speaker
+            assert res.mime_type == "audio/wav"
+            assert res.audio_bytes == short_wav
+
+    assert len(seen_requests) == 4
+    for req, expected_speaker in zip(
+        seen_requests, ("blossom", "gulch", "ironwood", "falcon"), strict=True
+    ):
+        assert req["url"] == "https://mist.api.rime.ai/"
+        assert req["headers"]["authorization"] == "Bearer test-rime-key"
+        assert req["headers"]["content-type"] == "application/json"
+        assert req["headers"]["accept"] == "audio/wav"
+        assert req["json"] == {
+            "speaker": expected_speaker,
+            "text": "Walk me through your approach.",
+            "samplingRate": 24000,
+            "lang": "en",
+        }
+        for forbidden_key in (
+            "modelId",
+            "timeScaleFactor",
+            "speedAlpha",
+            "pauseBetweenBrackets",
+            "phonemizeBetweenBrackets",
+            "inlineSpeedAlpha",
+        ):
+            assert forbidden_key not in req["json"]
+
+    # 1b. Single-chunk streaming WAV with 0xFFFFFFFF headers is normalized to exact sizes
+    single_placeholder_wav = _make_sine_wav_bytes(0.1, sample_rate=24000, placeholder_sizes=True)
+
+    def mock_single_placeholder(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=single_placeholder_wav)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(mock_single_placeholder)
+    ) as client:
+        norm_res = await synthesize_speech("Short prompt.", "friendly_peer", client=client)
+    assert norm_res is not None
+    assert norm_res.audio_bytes == short_wav
+    assert int.from_bytes(norm_res.audio_bytes[4:8], "little") == len(norm_res.audio_bytes) - 8
+    with wave.open(io.BytesIO(norm_res.audio_bytes), "rb") as wf:
+        assert wf.getnframes() == int(0.1 * 24000)
+
+    # 2b. Verify chunk_tts_text fallback chain (sentence -> clause -> whitespace -> hard slice)
+    sentence_text = ("First sentence. " * 60) + ("Second sentence? " * 40)
+    sent_chunks = chunk_tts_text(sentence_text)
+    assert len(sent_chunks) >= 2
+    assert all(1 <= len(c) <= 950 and c.endswith((".", "?")) for c in sent_chunks[:-1])
+
+    clause_text = ("clause item with details, " * 55).rstrip(", ")
+    clause_chunks = chunk_tts_text(clause_text)
+    assert len(clause_chunks) >= 2
+    assert all(1 <= len(c) <= 950 for c in clause_chunks)
+    assert clause_chunks[0].endswith(",")
+
+    unbreakable = "x" * 2000
+    hard_chunks = chunk_tts_text(unbreakable)
+    assert [len(c) for c in hard_chunks] == [950, 950, 100]
+
+    # 2. >1,000-char text (including single long sentence without punctuation) chunks <=950
+    # and stitches streaming WAV chunks (with 0xFFFFFFFF sizes) into one valid 24kHz mono WAV
+    long_unpunctuated = " ".join(["distributed"] * 120)  # ~1439 chars, zero punctuation
+    assert len(long_unpunctuated) > 1000
+    unpunct_chunks = chunk_tts_text(long_unpunctuated)
+    assert len(unpunct_chunks) >= 2
+    assert all(1 <= len(c) <= 950 for c in unpunct_chunks)
+    assert " ".join(unpunct_chunks) == long_unpunctuated
+
+    chunk_wav_placeholder = _make_sine_wav_bytes(0.1, sample_rate=24000, placeholder_sizes=True)
+    # Also test a chunk using 0x00000000 placeholder data chunk size
+    chunk_wav_zero = bytearray(chunk_wav_placeholder)
+    d_idx = chunk_wav_zero.find(b"data")
+    chunk_wav_zero[d_idx + 4 : d_idx + 8] = b"\x00\x00\x00\x00"
+
+    chunk_payloads = [chunk_wav_placeholder, bytes(chunk_wav_zero)]
+    chunk_texts_sent: list[str] = []
+
+    def mock_chunked_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        chunk_texts_sent.append(body["text"])
+        idx = min(len(chunk_texts_sent) - 1, len(chunk_payloads) - 1)
+        return httpx.Response(200, content=chunk_payloads[idx])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_chunked_handler)) as client:
+        stitched_res = await synthesize_speech(long_unpunctuated, "bar_raiser", client=client)
+
+    assert stitched_res is not None
+    assert len(chunk_texts_sent) == len(unpunct_chunks)
+    assert all(len(c) <= 950 for c in chunk_texts_sent)
+    assert stitched_res.audio_bytes[:4] == b"RIFF"
+    riff_declared_size = int.from_bytes(stitched_res.audio_bytes[4:8], "little")
+    assert riff_declared_size == len(stitched_res.audio_bytes) - 8
+    with wave.open(io.BytesIO(stitched_res.audio_bytes), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() == int(0.1 * 24000) * len(unpunct_chunks)
+
+    # 3. 429 triggers 3 retries with jittered 1s/2s/4s backoff -> TTSSynthesisError("rate_limited")
     sleep_delays: list[float] = []
-
-    class FakeInteractions:
-        async def create(self, **kwargs):
-            models_called.append(kwargs["model"])
-            assert kwargs["stream"] is False
-            assert kwargs["response_format"] == {"type": "audio"}
-            assert kwargs["generation_config"] == {"speech_config": [{"voice": "Charon"}]}
-            if kwargs["model"] == MODEL_TTS_PRIMARY:
-                raise FakeRateLimitError("429 RESOURCE_EXHAUSTED")
-            return FakeInteraction(sample_b64)
-
-    class FakeAio:
-        interactions = FakeInteractions()
-
-    class FakeClient:
-        aio = FakeAio()
 
     async def fake_sleep(delay: float) -> None:
         sleep_delays.append(delay)
 
-    with (
-        patch("app.services.tts_service.create_tts_client", return_value=FakeClient()),
-        patch("app.services.tts_service.asyncio.sleep", side_effect=fake_sleep),
-    ):
-        res = await synthesize_speech("Tell me more.", "skeptical_hiring_manager")
+    post_calls = 0
 
-    assert res is not None
-    assert res.audio_bytes == sample_wav
-    assert res.audio_bytes[:4] == b"RIFF"
-    assert res.model_used == MODEL_TTS_FALLBACK
-    assert sleep_delays == [2.0, 4.0, 8.0]
-    assert models_called == [
-        MODEL_TTS_PRIMARY,
-        MODEL_TTS_PRIMARY,
-        MODEL_TTS_PRIMARY,
-        MODEL_TTS_PRIMARY,
-        MODEL_TTS_FALLBACK,
-    ]
+    def mock_429_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        post_calls += 1
+        return httpx.Response(429, text="rate limited")
 
-    # When BOTH models exhaust 429 -> returns None (triggers tts_fallback)
-    class Always429Interactions:
-        async def create(self, **_kwargs):
-            raise FakeRateLimitError("429 RESOURCE_EXHAUSTED")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_429_handler)) as client:
+        with (
+            patch("app.services.tts_service.asyncio.sleep", side_effect=fake_sleep),
+            pytest.raises(TTSSynthesisError) as exc_429,
+        ):
+            await synthesize_speech("Tell me more.", "skeptical_hiring_manager", client=client)
+    assert exc_429.value.reason == "rate_limited"
+    assert post_calls == 4
+    assert len(sleep_delays) == 3
+    assert 1.1 <= sleep_delays[0] <= 1.4
+    assert 2.1 <= sleep_delays[1] <= 2.4
+    assert 4.1 <= sleep_delays[2] <= 4.4
 
-    class Always429Client:
-        class aio:
-            interactions = Always429Interactions()
+    # 4. TimeoutException retries 3 times then raises TTSSynthesisError("tts_unavailable")
+    sleep_delays.clear()
+    post_calls = 0
 
-    with (
-        patch("app.services.tts_service.create_tts_client", return_value=Always429Client()),
-        patch("app.services.tts_service.asyncio.sleep", side_effect=fake_sleep),
-    ):
-        exhausted = await synthesize_speech("Hello", "friendly_peer")
-    assert exhausted is None
+    def mock_timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        post_calls += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_timeout_handler)) as client:
+        with (
+            patch("app.services.tts_service.asyncio.sleep", side_effect=fake_sleep),
+            pytest.raises(TTSSynthesisError) as exc_to,
+        ):
+            await synthesize_speech("Timeout check.", "friendly_peer", client=client)
+    assert exc_to.value.reason == "tts_unavailable"
+    assert post_calls == 4
+    assert len(sleep_delays) == 3
+
+    # 5. 401/402 fails fast with 0 retries (1 HTTP call total)
+    for err_status in (401, 402):
+        sleep_delays.clear()
+        post_calls = 0
+
+        def mock_client_err_handler(_request: httpx.Request, status=err_status) -> httpx.Response:
+            nonlocal post_calls
+            post_calls += 1
+            return httpx.Response(status, text="unauthorized")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(mock_client_err_handler)
+        ) as client:
+            with (
+                patch("app.services.tts_service.asyncio.sleep", side_effect=fake_sleep),
+                pytest.raises(TTSSynthesisError) as exc_auth,
+            ):
+                await synthesize_speech("Auth check.", "friendly_peer", client=client)
+        assert exc_auth.value.reason == "tts_unavailable"
+        assert post_calls == 1
+        assert sleep_delays == []
+
+    # 6. Missing RIME_API_KEY fails fast with 0 retries and 0 HTTP calls
+    monkeypatch.setattr(settings, "rime_api_key", "")
+    post_calls = 0
+
+    def mock_should_not_run(_request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        post_calls += 1
+        return httpx.Response(200, content=short_wav)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_should_not_run)) as client:
+        with pytest.raises(TTSSynthesisError) as exc_nokey:
+            await synthesize_speech("Missing key check.", "friendly_peer", client=client)
+    assert exc_nokey.value.reason == "tts_unavailable"
+    assert post_calls == 0
+
+    # 7. FastAPI lifespan creates and closes shared app.state.tts_http_client cleanly
+    from app.main import lifespan
+
+    try:
+        async with lifespan(app):
+            shared_client = app.state.tts_http_client
+            assert isinstance(shared_client, httpx.AsyncClient)
+            assert not shared_client.is_closed
+        assert shared_client.is_closed
+        assert app.state.tts_http_client is None
+    finally:
+        app.state.tts_http_client = None
 
 
 @pytest.mark.asyncio
@@ -321,13 +499,11 @@ async def test_voice_start_turn_and_audio_range_206_with_ownership(tmp_path: Pat
             ]
         )
 
-        from app.services.tts_service import TtsSynthesisResult
-
         tts_payload = TtsSynthesisResult(
             audio_bytes=sample_wav,
             audio_base64=sample_b64,
             mime_type="audio/wav",
-            model_used=MODEL_TTS_PRIMARY,
+            speaker="falcon",
         )
 
         # 1. Voice /start emits interviewer_text, tts_audio, done
@@ -361,7 +537,10 @@ async def test_voice_start_turn_and_audio_range_206_with_ownership(tmp_path: Pat
                 "app.graphs.live_interview.nodes.ainvoke_with_retry",
                 new=AsyncMock(return_value=turn_decision),
             ),
-            patch("app.api.sessions.synthesize_speech", new=AsyncMock(return_value=None)),
+            patch(
+                "app.api.sessions.synthesize_speech",
+                new=AsyncMock(side_effect=TTSSynthesisError("rate_limited")),
+            ),
         ):
             turn_resp = await client_a.post(
                 f"/api/sessions/{sid}/turn",

@@ -19,8 +19,6 @@ class PersonaOption:
     id: str
     label: str
     description: str
-    voice_name: str
-    style: str
 
 
 @dataclass(frozen=True)
@@ -134,29 +132,21 @@ PERSONA_OPTIONS: tuple[PersonaOption, ...] = (
         description=(
             "Collaborative senior teammate focused on clear thinking and supportive follow-ups."
         ),
-        voice_name="Kore",
-        style="warm, encouraging",
     ),
     PersonaOption(
         id="skeptical_hiring_manager",
         label="Skeptical Hiring Manager",
         description="Direct lead who probes assumptions, ownership, and production edge cases.",
-        voice_name="Charon",
-        style="direct, mildly skeptical",
     ),
     PersonaOption(
         id="startup_founder",
         label="Startup Founder",
         description="Crisp, fast-paced builder testing pragmatism, speed, and product instincts.",
-        voice_name="Puck",
-        style="crisp, fast-paced",
     ),
     PersonaOption(
         id="bar_raiser",
         label="Bar Raiser",
         description="Calm, high-bar evaluator probing depth, scale, and rigorous trade-offs.",
-        voice_name="Fenrir",
-        style="calm, authoritative",
     ),
 )
 

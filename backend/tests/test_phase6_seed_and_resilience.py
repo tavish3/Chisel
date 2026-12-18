@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langchain_google_genai.chat_models import GoogleRateLimitError
@@ -33,7 +34,7 @@ from app.db.seed_demo import (
 )
 from app.db.session import async_session_maker, engine
 from app.graphs.live_interview.graph import build_live_interview_graph
-from app.graphs.live_interview.state import PlannedQuestion, SessionPlanOutput
+from app.graphs.live_interview.state import PlannedQuestion, SessionPlanOutput, TurnDecision
 from app.graphs.post_interview.graph import run_post_interview_evaluation
 from app.main import app
 from app.schemas.report import RedFlagsResult
@@ -42,7 +43,11 @@ from app.services.gemini_client import (
     ainvoke_with_retry,
 )
 from app.services.stt_service import MODEL_TRANSCRIBE, transcribe_live
-from app.services.tts_service import MODEL_TTS_FALLBACK, MODEL_TTS_PRIMARY, synthesize_speech
+from app.services.tts_service import (
+    DEFAULT_RIME_TTS_URL,
+    TTSSynthesisError,
+    synthesize_speech,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -363,7 +368,7 @@ async def test_seed_demo_idempotency_reports_audio_cues_and_range_206() -> None:
 
 
 @pytest.mark.asyncio
-async def test_429_backoff_resilience_for_flash_lite_and_tts_fallback() -> None:
+async def test_429_backoff_resilience_for_flash_lite_and_tts_fallback(monkeypatch) -> None:
     # 1. Core LLM Flash-Lite 429 exponential backoff + jitter (2s/4s/8s) with no model fallback
     class FakeRunnable:
         def __init__(self, thinking_level: str) -> None:
@@ -442,47 +447,58 @@ async def test_429_backoff_resilience_for_flash_lite_and_tts_fallback() -> None:
     assert 8.1 <= sleep_delays[2] <= 8.5
     assert recorded_calls == [(MODEL_FLASH_LITE, "high")] * 4
 
-    # 2. TTS 429 on gemini-3.8-flash-tts -> gemini-3.8-flash-lite-tts -> None (tts_fallback)
+    # 2. Rime Mist v3 TTS 429 retries 3 times with jittered 1s/2s/4s backoff (no model fallback)
+    monkeypatch.setattr(settings, "rime_api_key", "test-rime-key")
+    monkeypatch.setattr(settings, "rime_tts_url", DEFAULT_RIME_TTS_URL)
+
     tts_sleep: list[float] = []
-    tts_models_seen: list[str] = []
-
-    class FakeRateLimitErr(Exception):
-        status_code = 429
-
-    class ExhaustedInteractions:
-        async def create(self, **kwargs):
-            tts_models_seen.append(kwargs["model"])
-            raise FakeRateLimitErr("429 RESOURCE_EXHAUSTED")
-
-    class ExhaustedClient:
-        class aio:
-            interactions = ExhaustedInteractions()
+    tts_posts: list[tuple[str, str]] = []
 
     async def fake_tts_sleep(delay: float) -> None:
         tts_sleep.append(delay)
 
-    with (
-        patch("app.services.tts_service.create_tts_client", return_value=ExhaustedClient()),
-        patch("app.services.tts_service.asyncio.sleep", side_effect=fake_tts_sleep),
-    ):
-        tts_out = await synthesize_speech("Welcome to Chisel.", "friendly_peer")
+    def mock_rime_429(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        tts_posts.append((str(request.url), str(body.get("speaker"))))
+        return httpx.Response(429, text="rate limited")
 
-    assert tts_out is None
-    assert tts_sleep == [2.0, 4.0, 8.0, 2.0, 4.0, 8.0]
-    assert tts_models_seen == [
-        MODEL_TTS_PRIMARY,
-        MODEL_TTS_PRIMARY,
-        MODEL_TTS_PRIMARY,
-        MODEL_TTS_PRIMARY,
-        MODEL_TTS_FALLBACK,
-        MODEL_TTS_FALLBACK,
-        MODEL_TTS_FALLBACK,
-        MODEL_TTS_FALLBACK,
-    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_rime_429)) as tts_client:
+        with (
+            patch("app.services.tts_service.asyncio.sleep", side_effect=fake_tts_sleep),
+            pytest.raises(TTSSynthesisError) as exc_tts_429,
+        ):
+            await synthesize_speech("Welcome to Chisel.", "friendly_peer", client=tts_client)
+
+    assert exc_tts_429.value.reason == "rate_limited"
+    assert len(tts_sleep) == 3
+    assert 1.1 <= tts_sleep[0] <= 1.4
+    assert 2.1 <= tts_sleep[1] <= 2.4
+    assert 4.1 <= tts_sleep[2] <= 4.4
+    assert tts_posts == [(DEFAULT_RIME_TTS_URL, "blossom")] * 4
+
+    # Non-retryable 401/402 fails fast with 0 retries -> TTSSynthesisError("tts_unavailable")
+    tts_sleep.clear()
+    tts_posts.clear()
+
+    def mock_rime_402(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        tts_posts.append((str(request.url), str(body.get("speaker"))))
+        return httpx.Response(402, text="payment required")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_rime_402)) as tts_client:
+        with (
+            patch("app.services.tts_service.asyncio.sleep", side_effect=fake_tts_sleep),
+            pytest.raises(TTSSynthesisError) as exc_tts_402,
+        ):
+            await synthesize_speech("Welcome to Chisel.", "bar_raiser", client=tts_client)
+
+    assert exc_tts_402.value.reason == "tts_unavailable"
+    assert tts_sleep == []
+    assert tts_posts == [(DEFAULT_RIME_TTS_URL, "falcon")]
 
 
 @pytest.mark.asyncio
-async def test_stt_429_retry_cleanup_and_voice_sse_tts_fallback(tmp_path) -> None:
+async def test_stt_429_retry_cleanup_and_voice_sse_tts_fallback(tmp_path, monkeypatch) -> None:
     # 1. STT retries 429 with 2s/4s/8s and deletes uploaded file even after transient errors
     sample_audio = tmp_path / "sample.webm"
     sample_audio.write_bytes(b"webm-payload")
@@ -553,6 +569,13 @@ async def test_stt_429_retry_cleanup_and_voice_sse_tts_fallback(tmp_path) -> Non
         sid = create_resp.json()["session_id"]
         created_ids.append(sid)
 
+        # 2. Voice /start emits tts_fallback(rate_limited) when Rime 429 retries exhaust;
+        # Voice /turn emits tts_fallback(tts_unavailable) immediately on 401;
+        # Partial-turn crash recovery re-synthesizes TTS without re-running LLM;
+        # end_early never calls TTS.
+        monkeypatch.setattr(settings, "rime_api_key", "test-rime-key")
+        monkeypatch.setattr(settings, "rime_tts_url", DEFAULT_RIME_TTS_URL)
+
         plan = SessionPlanOutput(
             questions=[
                 PlannedQuestion(
@@ -561,36 +584,168 @@ async def test_stt_429_retry_cleanup_and_voice_sse_tts_fallback(tmp_path) -> Non
             ]
         )
 
-        class Always429TtsInteractions:
-            async def create(self, **_kwargs):
-                err = RuntimeError("429 RESOURCE_EXHAUSTED")
-                err.status_code = 429  # type: ignore[attr-defined]
-                raise err
-
-        class Always429TtsClient:
-            class aio:
-                interactions = Always429TtsInteractions()
-
         async def fast_sleep(_delay: float) -> None:
             return None
 
-        with (
-            patch(
-                "app.graphs.live_interview.nodes.ainvoke_with_retry",
-                new=AsyncMock(return_value=plan),
-            ),
-            patch("app.services.tts_service.create_tts_client", return_value=Always429TtsClient()),
-            patch("app.services.tts_service.asyncio.sleep", side_effect=fast_sleep),
-        ):
-            start_resp = await client.post(f"/api/sessions/{sid}/start")
+        start_posts = 0
 
-        assert start_resp.status_code == 200
-        start_events = _parse_sse(start_resp.text)
-        assert [name for name, _ in start_events] == ["interviewer_text", "tts_fallback", "done"]
-        assert dict(start_events)["tts_fallback"] == {
-            "reason": "rate_limited",
-            "enable_captions": True,
-        }
+        def mock_start_429(_request: httpx.Request) -> httpx.Response:
+            nonlocal start_posts
+            start_posts += 1
+            return httpx.Response(429, text="rate limited")
+
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(mock_start_429)
+            ) as tts_client:
+                app.state.tts_http_client = tts_client
+                with (
+                    patch(
+                        "app.graphs.live_interview.nodes.ainvoke_with_retry",
+                        new=AsyncMock(return_value=plan),
+                    ),
+                    patch("app.services.tts_service.asyncio.sleep", side_effect=fast_sleep),
+                ):
+                    start_resp = await client.post(f"/api/sessions/{sid}/start")
+
+            assert start_resp.status_code == 200
+            assert start_posts == 4
+            start_events = _parse_sse(start_resp.text)
+            assert [name for name, _ in start_events] == [
+                "interviewer_text",
+                "tts_fallback",
+                "done",
+            ]
+            assert dict(start_events)["tts_fallback"] == {
+                "reason": "rate_limited",
+                "enable_captions": True,
+            }
+
+            # /turn hitting 401 fails fast with 1 call (0 retries) -> tts_unavailable
+            turn_posts = 0
+
+            def mock_turn_401(_request: httpx.Request) -> httpx.Response:
+                nonlocal turn_posts
+                turn_posts += 1
+                return httpx.Response(401, text="invalid key")
+
+            turn_dec = TurnDecision(
+                turn_classification="answer",
+                should_probe=True,
+                difficulty_delta=0,
+                coach_feedback="Dig into memory limits.",
+                interviewer_reply="How do you bound Redis memory usage?",
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(mock_turn_401)
+            ) as tts_client:
+                app.state.tts_http_client = tts_client
+                with (
+                    patch(
+                        "app.graphs.live_interview.nodes.ainvoke_with_retry",
+                        new=AsyncMock(return_value=turn_dec),
+                    ),
+                    patch("app.services.tts_service.asyncio.sleep", side_effect=fast_sleep),
+                ):
+                    turn_401_resp = await client.post(
+                        f"/api/sessions/{sid}/turn",
+                        data={"action_type": "answer", "text": "We configure allkeys-lru."},
+                    )
+            assert turn_401_resp.status_code == 200
+            assert turn_posts == 1
+            turn_401_events = _parse_sse(turn_401_resp.text)
+            assert dict(turn_401_events)["tts_fallback"] == {
+                "reason": "tts_unavailable",
+                "enable_captions": True,
+            }
+
+            # Partial-turn crash recovery still synthesizes Rime TTS without re-running LLM
+            from langgraph.types import Command
+
+            graph = app.state.live_interview_graph
+            cfg = {"configurable": {"thread_id": f"session:{sid}"}}
+            recovery_dec = TurnDecision(
+                turn_classification="answer",
+                should_probe=False,
+                difficulty_delta=0,
+                coach_feedback="Good wrap-up.",
+                interviewer_reply="That wraps up our core questions. What questions do you have?",
+            )
+            with patch(
+                "app.graphs.live_interview.nodes.ainvoke_with_retry",
+                new=AsyncMock(return_value=recovery_dec),
+            ):
+                await graph.ainvoke(
+                    Command(
+                        resume={
+                            "text": "We set maxmemory and alert at 80 percent.",
+                            "action_type": "answer",
+                            "audio_path": None,
+                            "duration_sec": None,
+                            "scratchpad_snapshot": None,
+                            "timed_out": False,
+                        }
+                    ),
+                    config=cfg,
+                )
+
+            rec_wav = (
+                b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"
+                b"\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00"
+                b"\x02\x00\x10\x00data\x00\x00\x00\x00"
+            )
+
+            def mock_rec_tts(_request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, content=rec_wav)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(mock_rec_tts)
+            ) as tts_client:
+                app.state.tts_http_client = tts_client
+                with patch(
+                    "app.graphs.live_interview.nodes.ainvoke_with_retry",
+                    new=AsyncMock(side_effect=AssertionError("Must not re-run LLM on recovery")),
+                ):
+                    rec_resp = await client.post(
+                        f"/api/sessions/{sid}/turn",
+                        data={
+                            "action_type": "answer",
+                            "text": "We set maxmemory and alert at 80 percent.",
+                        },
+                    )
+            assert rec_resp.status_code == 200
+            rec_events = _parse_sse(rec_resp.text)
+            assert [name for name, _ in rec_events] == [
+                "transcript",
+                "coach_feedback",
+                "interviewer_text",
+                "tts_audio",
+                "done",
+            ]
+
+            # end_early must NEVER call TTS or emit tts_fallback
+            end_tts_calls = 0
+
+            def mock_end_no_tts(_request: httpx.Request) -> httpx.Response:
+                nonlocal end_tts_calls
+                end_tts_calls += 1
+                return httpx.Response(200, content=rec_wav)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(mock_end_no_tts)
+            ) as tts_client:
+                app.state.tts_http_client = tts_client
+                end_resp = await client.post(
+                    f"/api/sessions/{sid}/turn",
+                    data={"action_type": "end_early"},
+                )
+            assert end_resp.status_code == 200
+            assert end_tts_calls == 0
+            end_names = [name for name, _ in _parse_sse(end_resp.text)]
+            assert "tts_audio" not in end_names
+            assert "tts_fallback" not in end_names
+        finally:
+            app.state.tts_http_client = None
 
         # Check post-interview unhandled error marks session failed cleanly
         async with async_session_maker() as db:

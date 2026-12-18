@@ -23,6 +23,7 @@ dependencies = [
     "pwdlib[argon2]",
     "python-multipart",
     "python-docx",
+    "httpx",
 ]
 
 [dependency-groups]
@@ -30,7 +31,6 @@ dev = [
     "ruff",
     "pytest",
     "pytest-asyncio",
-    "httpx",
 ]
 
 [tool.uv]

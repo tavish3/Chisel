@@ -79,6 +79,9 @@ async def test_presets_endpoint_requires_auth_and_returns_spec_configs() -> None
         data = resp.json()
         assert len(data["presets"]) == 6
         assert len(data["personas"]) == 4
+        assert all(
+            "voice_name" not in p and "style" not in p for p in data["personas"]
+        )
         assert len(data["company_styles"]) == 5
         assert len(data["round_types"]) == 4
         assert len(data["length_presets"]) == 3

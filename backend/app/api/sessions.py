@@ -61,7 +61,7 @@ from app.services.presets import (
     is_stretch_role,
 )
 from app.services.stt_service import transcribe_live
-from app.services.tts_service import synthesize_speech
+from app.services.tts_service import TTSSynthesisError, synthesize_speech
 
 logger = logging.getLogger(__name__)
 
@@ -239,9 +239,24 @@ async def _synthesize_voice_sse(
     text: str,
     persona: str,
     action_type: str | None = None,
-) -> ServerSentEvent:
+    *,
+    client: Any = None,
+) -> ServerSentEvent | None:
     try:
-        tts_res = await synthesize_speech(text, persona, action_type=action_type)
+        kwargs: dict[str, Any] = {"action_type": action_type}
+        if client is not None:
+            kwargs["client"] = client
+        tts_res = await synthesize_speech(text, persona, **kwargs)
+    except TTSSynthesisError as exc:
+        logger.warning(
+            "TTS synthesis unavailable (%s); falling back to captions: %s",
+            exc.reason,
+            exc,
+        )
+        return ServerSentEvent(
+            event="tts_fallback",
+            data=json.dumps({"reason": exc.reason, "enable_captions": True}),
+        )
     except Exception as exc:
         logger.warning("TTS synthesis failed unexpectedly; falling back to captions: %s", exc)
         return ServerSentEvent(
@@ -250,10 +265,7 @@ async def _synthesize_voice_sse(
         )
 
     if tts_res is None:
-        return ServerSentEvent(
-            event="tts_fallback",
-            data=json.dumps({"reason": "rate_limited", "enable_captions": True}),
-        )
+        return None
 
     return ServerSentEvent(
         event="tts_audio",
@@ -527,6 +539,7 @@ async def start_session(
         raise
 
     graph = request.app.state.live_interview_graph
+    tts_client = getattr(request.app.state, "tts_http_client", None)
     thread_config = {"configurable": {"thread_id": f"session:{session_id}"}}
 
     async def event_stream() -> AsyncIterator[ServerSentEvent]:
@@ -556,11 +569,14 @@ async def start_session(
                         ),
                     )
                     if sess.modality == "voice":
-                        yield await _synthesize_voice_sse(
+                        tts_ev = await _synthesize_voice_sse(
                             turn0.transcript,
                             sess.persona,
                             turn0.action_type,
+                            client=tts_client,
                         )
+                        if tts_ev is not None:
+                            yield tts_ev
                     yield ServerSentEvent(
                         event="done",
                         data=json.dumps(
@@ -731,11 +747,14 @@ async def start_session(
                     ),
                 )
                 if sess.modality == "voice":
-                    yield await _synthesize_voice_sse(
+                    tts_ev = await _synthesize_voice_sse(
                         first_msg["content"],
                         sess.persona,
                         first_msg.get("action_type"),
+                        client=tts_client,
                     )
+                    if tts_ev is not None:
+                        yield tts_ev
                 yield ServerSentEvent(
                     event="done",
                     data=json.dumps(
@@ -828,6 +847,7 @@ async def submit_turn(
         raise
 
     graph = request.app.state.live_interview_graph
+    tts_client = getattr(request.app.state, "tts_http_client", None)
     thread_config = {"configurable": {"thread_id": f"session:{session_id}"}}
     base_resume_payload = TurnResumePayload(
         text=cleaned_text,
@@ -1029,11 +1049,14 @@ async def submit_turn(
                             )
 
                     if sess.modality == "voice" and last_interviewer_msg is not None:
-                        yield await _synthesize_voice_sse(
+                        tts_ev = await _synthesize_voice_sse(
                             last_interviewer_msg["content"],
                             sess.persona,
                             last_interviewer_msg.get("action_type"),
+                            client=tts_client,
                         )
+                        if tts_ev is not None:
+                            yield tts_ev
 
                 if session_ended_payload is not None:
                     yield ServerSentEvent(
