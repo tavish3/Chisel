@@ -180,4 +180,32 @@ describe("interviewStore Voice State Machine", () => {
     expect(useInterviewStore.getState().voiceState).toBe("IDLE");
     expect(useInterviewStore.getState().pendingVoiceSubmit).toBeNull();
   });
+
+  it("clears voice timers and preserves AI_SPEAKING cleanly on finishVoiceSession and terminal initFromSession", () => {
+    const store = useInterviewStore.getState();
+    store.initFromSession(makeVoiceSession({ time_limit_sec: 60, think_time_sec: 6 }));
+    store.setTtsAudio("UklGRg==");
+    store.beginAiSpeaking();
+
+    store.finishVoiceSession({ preserveAiSpeaking: true });
+    expect(useInterviewStore.getState().voiceState).toBe("AI_SPEAKING");
+    expect(useInterviewStore.getState().remainingSec).toBeNull();
+
+    // Terminal refresh while TTS is still playing keeps AI_SPEAKING and Repeat buffer intact
+    store.initFromSession(
+      makeVoiceSession({
+        status: "evaluating",
+        current_phase: "finished",
+        current_question_index: -1,
+      }),
+    );
+    expect(useInterviewStore.getState().voiceState).toBe("AI_SPEAKING");
+    expect(useInterviewStore.getState().lastTtsAudioBase64).toBe("UklGRg==");
+
+    // Audio ends after session finished -> transitions cleanly to IDLE
+    store.finishVoiceSession();
+    expect(useInterviewStore.getState().voiceState).toBe("IDLE");
+    vi.advanceTimersByTime(100_000);
+    expect(useInterviewStore.getState().pendingVoiceSubmit).toBeNull();
+  });
 });

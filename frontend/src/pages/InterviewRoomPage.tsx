@@ -84,6 +84,7 @@ export function InterviewRoomPage({ user }: PageProps) {
     beginAiSpeaking,
     manualDoneSpeaking,
     pauseVoiceTurn,
+    finishVoiceSession,
     setTtsAudio,
     activateTtsFallback,
     toggleCaptions,
@@ -93,6 +94,7 @@ export function InterviewRoomPage({ user }: PageProps) {
   const [draft, setDraft] = useState("");
   const [loadingRoom, setLoadingRoom] = useState(true);
   const [confirmEndEarly, setConfirmEndEarly] = useState(false);
+  const [endedHasReport, setEndedHasReport] = useState<boolean | null>(null);
   const [ringAmplitude, setRingAmplitude] = useState(0);
   const [micError, setMicError] = useState<string | null>(null);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
@@ -104,7 +106,6 @@ export function InterviewRoomPage({ user }: PageProps) {
   const vadRef = useRef<VadController | null>(null);
   const vadInitPromiseRef = useRef<Promise<VadController | null> | null>(null);
   const recorderRef = useRef<TurnAudioRecorder>(new TurnAudioRecorder());
-  const sessionEndedPendingRef = useRef(false);
   const voiceSubmitLockRef = useRef(false);
 
   useEffect(() => {
@@ -219,19 +220,15 @@ export function InterviewRoomPage({ user }: PageProps) {
         onEnded: () => {
           if (!mountedRef.current) return;
           setRingAmplitude(0);
-          if (sessionEndedPendingRef.current) {
-            sessionEndedPendingRef.current = false;
-            void queryClient.invalidateQueries({ queryKey: ["sessions", "paused"] });
-            navigate(`/session/${id}/report`);
-            return;
-          }
           if (useInterviewStore.getState().session?.status === "in_progress") {
             void startListeningTurn();
+          } else {
+            useInterviewStore.getState().finishVoiceSession();
           }
         },
       });
     },
-    [id, navigate, queryClient, startListeningTurn],
+    [id, startListeningTurn],
   );
 
   // Discard unsubmitted MediaRecorder buffer immediately whenever Pause occurs
@@ -246,7 +243,7 @@ export function InterviewRoomPage({ user }: PageProps) {
     let active = true;
     setLoadingRoom(true);
     setError(null);
-    sessionEndedPendingRef.current = false;
+    setEndedHasReport(null);
 
     sessionsApi
       .get(id)
@@ -426,8 +423,8 @@ export function InterviewRoomPage({ user }: PageProps) {
       }
 
       let sawTtsAudio = false;
-      let sawTtsFallback = false;
       let ended = false;
+      let shouldAutoNavigate = false;
 
       try {
         await sessionsApi.turnStream(id, formData, {
@@ -483,15 +480,18 @@ export function InterviewRoomPage({ user }: PageProps) {
             void playInterviewerTts(ev.audio_base64, ev.mime_type);
           },
           onTtsFallback: () => {
-            sawTtsFallback = true;
             activateTtsFallback();
           },
-          onSessionEnded: () => {
+          onSessionEnded: (ev) => {
             ended = true;
             void queryClient.invalidateQueries({ queryKey: ["sessions", "paused"] });
-            if (sawTtsAudio && !sawTtsFallback && actionType !== "end_early") {
-              sessionEndedPendingRef.current = true;
-            } else {
+            setSessionStatus(ev.status);
+            setEndedHasReport(ev.has_report);
+            void vadRef.current?.setMuted(true);
+            recorderRef.current.discard();
+            finishVoiceSession({ preserveAiSpeaking: true });
+            if (actionType === "end_early") {
+              shouldAutoNavigate = true;
               navigate(`/session/${id}/report`);
             }
           },
@@ -500,11 +500,11 @@ export function InterviewRoomPage({ user }: PageProps) {
           },
         });
 
-        if (!ended) {
+        if (!shouldAutoNavigate) {
           const refreshed = await sessionsApi.get(id);
           if (mountedRef.current) {
             initFromSession(refreshed);
-            if (!sawTtsAudio) {
+            if (!ended && !sawTtsAudio && refreshed.status === "in_progress") {
               void startListeningTurn();
             }
           }
@@ -518,7 +518,7 @@ export function InterviewRoomPage({ user }: PageProps) {
           } catch {
             // Keep view if sync fetch fails
           }
-          if (!ended) {
+          if (!ended && useInterviewStore.getState().session?.status === "in_progress") {
             void startListeningTurn();
           }
         }
@@ -539,11 +539,13 @@ export function InterviewRoomPage({ user }: PageProps) {
       appendTurn,
       setCoachFeedback,
       setProgress,
+      setSessionStatus,
       setStreaming,
       setError,
       initFromSession,
       playInterviewerTts,
       activateTtsFallback,
+      finishVoiceSession,
       startListeningTurn,
       navigate,
       queryClient,
@@ -633,7 +635,7 @@ export function InterviewRoomPage({ user }: PageProps) {
     }
     formData.append("timed_out", "false");
 
-    let ended = false;
+    let shouldAutoNavigate = false;
     try {
       await sessionsApi.turnStream(id, formData, {
         onCoachFeedback: (ev) => {
@@ -664,19 +666,25 @@ export function InterviewRoomPage({ user }: PageProps) {
             created_at: new Date().toISOString(),
           });
         },
-        onSessionEnded: () => {
-          ended = true;
-          queryClient.invalidateQueries({ queryKey: ["sessions", "paused"] });
-          navigate(`/session/${id}/report`);
+        onSessionEnded: (ev) => {
+          void queryClient.invalidateQueries({ queryKey: ["sessions", "paused"] });
+          setSessionStatus(ev.status);
+          setEndedHasReport(ev.has_report);
+          if (actionType === "end_early") {
+            shouldAutoNavigate = true;
+            navigate(`/session/${id}/report`);
+          }
         },
         onDone: (ev) => {
           setProgress(ev.current_phase, ev.current_question_index, ev.difficulty_level);
         },
       });
 
-      if (!ended) {
+      if (!shouldAutoNavigate) {
         const refreshed = await sessionsApi.get(id);
-        initFromSession(refreshed);
+        if (mountedRef.current) {
+          initFromSession(refreshed);
+        }
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to submit turn.");
@@ -731,6 +739,21 @@ export function InterviewRoomPage({ user }: PageProps) {
 
   const latestInterviewerTurn = [...turns].reverse().find((t) => t.speaker === "interviewer");
   const isVoiceMode = session.modality === "voice";
+  const isFinished =
+    session.status === "evaluating" ||
+    session.status === "completed" ||
+    session.status === "partial" ||
+    session.status === "failed";
+  const canGradeReport =
+    endedHasReport ?? (session.status !== "partial" || session.attempted_core_questions > 0);
+  const finishCtaLabel = canGradeReport ? "Grade & View Report" : "View Session Summary";
+  const handleGoToReport = () => {
+    if (!id) return;
+    stopTtsPlayback();
+    setRingAmplitude(0);
+    void queryClient.invalidateQueries({ queryKey: ["sessions", "paused"] });
+    navigate(`/session/${id}/report`);
+  };
   const isListeningVoice =
     voiceState === "LISTENING_NORMAL" ||
     voiceState === "SOFT_NUDGE_30S" ||
@@ -1023,6 +1046,41 @@ export function InterviewRoomPage({ user }: PageProps) {
                       Done Speaking
                     </Button>
                   </div>
+                ) : isFinished ? (
+                  <div
+                    data-testid="interview-finished-panel"
+                    className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-4"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant={captionsVisible ? "secondary" : "outline"}
+                        size="sm"
+                        onClick={toggleCaptions}
+                      >
+                        {captionsVisible ? "Hide Captions" : "Show Captions"}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={!lastTtsAudioBase64 || voiceState === "AI_SPEAKING"}
+                        title={
+                          lastTtsAudioBase64
+                            ? "Replay final prompt audio"
+                            : "Audio replay unavailable"
+                        }
+                        onClick={() => void handleRepeatTts()}
+                      >
+                        Repeat
+                      </Button>
+                    </div>
+
+                    <Button type="button" onClick={handleGoToReport}>
+                      {finishCtaLabel}
+                    </Button>
+                  </div>
                 ) : null}
               </div>
             ) : (
@@ -1149,6 +1207,25 @@ export function InterviewRoomPage({ user }: PageProps) {
                         {isStreaming ? "Sending..." : "Send Answer"}
                       </Button>
                     </div>
+                  </div>
+                ) : isFinished ? (
+                  <div
+                    data-testid="interview-finished-panel"
+                    className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-5 py-4"
+                  >
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-medium text-[var(--ink-primary)]">
+                        Interview Complete
+                      </p>
+                      <p className="text-xs text-[var(--ink-secondary)]">
+                        {canGradeReport
+                          ? "Review the interviewer's final response above, then view your evaluation."
+                          : "Session ended before any core questions were attempted."}
+                      </p>
+                    </div>
+                    <Button type="button" onClick={handleGoToReport}>
+                      {finishCtaLabel}
+                    </Button>
                   </div>
                 ) : null}
               </div>

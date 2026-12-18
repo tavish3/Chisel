@@ -88,6 +88,7 @@ interface InterviewStoreState {
   handleVadSpeechEnd: () => void;
   manualDoneSpeaking: () => void;
   pauseVoiceTurn: () => void;
+  finishVoiceSession: (options?: { preserveAiSpeaking?: boolean }) => void;
   setTtsAudio: (audioBase64: string | null) => void;
   activateTtsFallback: () => void;
   setCaptionsVisible: (visible: boolean) => void;
@@ -140,7 +141,9 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => {
     initFromSession: (detail) =>
       set((state) => {
         const sameSession = state.sessionId === detail.id;
-        if (!sameSession || detail.status === "paused") {
+        const isTerminal =
+          detail.status !== "in_progress" && detail.status !== "setup";
+        if (!sameSession || detail.status === "paused" || isTerminal) {
           clearAllVoiceTimers();
         }
         const lastCoach =
@@ -158,14 +161,29 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => {
           scratchpadOpen: sameSession ? state.scratchpadOpen : false,
           timeLimitSec: detail.time_limit_sec,
           thinkTimeSec: detail.think_time_sec,
-          remainingSec: sameSession ? state.remainingSec : detail.time_limit_sec,
-          voiceState: !sameSession || detail.status === "paused" ? "IDLE" : state.voiceState,
-          thinkTimeActive: !sameSession || detail.status === "paused" ? false : state.thinkTimeActive,
+          remainingSec: isTerminal
+            ? null
+            : sameSession
+              ? state.remainingSec
+              : detail.time_limit_sec,
+          voiceState:
+            !sameSession || detail.status === "paused"
+              ? "IDLE"
+              : isTerminal
+                ? state.voiceState === "AI_SPEAKING"
+                  ? "AI_SPEAKING"
+                  : "IDLE"
+                : state.voiceState,
+          thinkTimeActive:
+            !sameSession || detail.status === "paused" || isTerminal
+              ? false
+              : state.thinkTimeActive,
           captionsVisible: sameSession ? state.captionsVisible : false,
           ttsFallbackActive: sameSession ? state.ttsFallbackActive : false,
           lastTtsAudioBase64:
             !sameSession || detail.status === "paused" ? null : state.lastTtsAudioBase64,
-          pendingVoiceSubmit: !sameSession ? null : state.pendingVoiceSubmit,
+          pendingVoiceSubmit:
+            !sameSession || isTerminal ? null : state.pendingVoiceSubmit,
           error: null,
         };
       }),
@@ -336,6 +354,20 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => {
         remainingSec: state.timeLimitSec,
         thinkTimeActive: false,
         lastTtsAudioBase64: null,
+        pendingVoiceSubmit: null,
+        voiceBufferDiscardNonce: state.voiceBufferDiscardNonce + 1,
+      }));
+    },
+
+    finishVoiceSession: (options) => {
+      clearAllVoiceTimers();
+      set((state) => ({
+        voiceState:
+          options?.preserveAiSpeaking && state.voiceState === "AI_SPEAKING"
+            ? "AI_SPEAKING"
+            : "IDLE",
+        remainingSec: null,
+        thinkTimeActive: false,
         pendingVoiceSubmit: null,
         voiceBufferDiscardNonce: state.voiceBufferDiscardNonce + 1,
       }));
