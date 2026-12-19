@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, NavLink, useNavigate } from "react-router-dom";
 
 import { authApi } from "../../lib/api";
+import { clearUserSessionCache } from "../../lib/queryCache";
 import type { User } from "../../lib/types";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -25,10 +26,10 @@ export function TopNav({ user }: TopNavProps) {
   const queryClient = useQueryClient();
 
   const logoutMutation = useMutation({
-    mutationFn: authApi.logout,
+    mutationFn: () => authApi.logout(),
     onSuccess: () => {
+      clearUserSessionCache(queryClient);
       queryClient.setQueryData(["auth", "me"], null);
-      queryClient.removeQueries({ queryKey: ["auth", "me"] });
       navigate("/login", { replace: true });
     },
   });

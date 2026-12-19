@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
@@ -18,6 +18,7 @@ import type {
   LengthPreset,
   Modality,
   PersonaType,
+  ResumeItem,
   RoundType,
   TargetLevel,
   User,
@@ -56,11 +57,11 @@ const LEVEL_LABELS: Record<string, string> = {
 
 export function SetupPage({ user }: PageProps) {
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const presetParam = searchParams.get("preset");
   const topicParam = searchParams.get("topic");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const draftResumeIdRef = useRef<string | null>(null);
 
   const { data: presetsData } = useQuery({
     queryKey: ["presets"],
@@ -68,15 +69,11 @@ export function SetupPage({ user }: PageProps) {
     staleTime: 5 * 60_000,
   });
 
-  const { data: resumes = [] } = useQuery({
-    queryKey: ["resumes"],
-    queryFn: resumesApi.list,
-  });
-
   const [presetId, setPresetId] = useState<string | null>(presetParam);
   const [topic, setTopic] = useState(topicParam ?? "");
   const [jdText, setJdText] = useState("");
   const [customDescription, setCustomDescription] = useState("");
+  const [uploadedResume, setUploadedResume] = useState<ResumeItem | null>(null);
   const [selectedResumeId, setSelectedResumeId] = useState<string | null>(null);
 
   const [modality, setModality] = useState<Modality>("text");
@@ -115,6 +112,12 @@ export function SetupPage({ user }: PageProps) {
     }
   }, [presetsData, presetParam, topicParam]);
 
+  useEffect(() => {
+    draftResumeIdRef.current = null;
+    setUploadedResume(null);
+    setSelectedResumeId(null);
+  }, [user.id]);
+
   const handleLengthChange = (nextLength: LengthPreset) => {
     setLengthPreset(nextLength);
     if (!warmupTouched) {
@@ -123,15 +126,17 @@ export function SetupPage({ user }: PageProps) {
   };
 
   const uploadMutation = useMutation({
-    mutationFn: resumesApi.upload,
+    mutationFn: (file: File) => resumesApi.upload(file),
     onSuccess: (uploaded) => {
       setFormError(null);
-      queryClient.setQueryData(["resumes"], (prev: typeof resumes | undefined) => [
-        uploaded,
-        ...(prev ?? []),
-      ]);
+      const prevId = draftResumeIdRef.current;
+      draftResumeIdRef.current = uploaded.id;
+      setUploadedResume(uploaded);
       setSelectedResumeId(uploaded.id);
       setCandidateLevel(uploaded.detected_level);
+      if (prevId && prevId !== uploaded.id) {
+        void resumesApi.remove(prevId).catch(() => {});
+      }
     },
     onError: (err) => {
       setFormError(err instanceof ApiError ? err.message : "Failed to parse resume.");
@@ -139,11 +144,14 @@ export function SetupPage({ user }: PageProps) {
   });
 
   const deleteResumeMutation = useMutation({
-    mutationFn: resumesApi.remove,
-    onSuccess: (_data, deletedId) => {
-      queryClient.setQueryData(["resumes"], (prev: typeof resumes | undefined) =>
-        (prev ?? []).filter((r) => r.id !== deletedId),
-      );
+    mutationFn: (resumeId: string) => resumesApi.remove(resumeId),
+    onSettled: (_data, _err, deletedId) => {
+      if (draftResumeIdRef.current === deletedId) {
+        draftResumeIdRef.current = null;
+      }
+      if (uploadedResume?.id === deletedId) {
+        setUploadedResume(null);
+      }
       if (selectedResumeId === deletedId) {
         setSelectedResumeId(null);
       }
@@ -153,6 +161,7 @@ export function SetupPage({ user }: PageProps) {
   const createSessionMutation = useMutation({
     mutationFn: sessionsApi.create,
     onSuccess: (created) => {
+      draftResumeIdRef.current = null;
       navigate(`/session/${created.session_id}`);
     },
     onError: (err) => {
@@ -160,10 +169,8 @@ export function SetupPage({ user }: PageProps) {
     },
   });
 
-  const selectedResume = useMemo(
-    () => resumes.find((r) => r.id === selectedResumeId) ?? null,
-    [resumes, selectedResumeId],
-  );
+  const selectedResume =
+    uploadedResume && uploadedResume.id === selectedResumeId ? uploadedResume : null;
 
   const selectedRoundConfig = useMemo(
     () => presetsData?.round_types.find((r) => r.id === roundType) ?? null,
@@ -288,7 +295,11 @@ export function SetupPage({ user }: PageProps) {
                       type="file"
                       accept=".pdf,.docx"
                       className="hidden"
-                      onChange={(e) => handleFileSelected(e.target.files?.[0])}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        handleFileSelected(file);
+                      }}
                     />
                     <p className="text-xs text-[var(--ink-secondary)]">
                       {uploadMutation.isPending
@@ -307,50 +318,49 @@ export function SetupPage({ user }: PageProps) {
                     </Button>
                   </div>
 
-                  {resumes.length > 0 ? (
+                  {uploadedResume ? (
                     <div className="space-y-2 pt-1">
-                      {resumes.map((resume) => {
-                        const isSelected = resume.id === selectedResumeId;
-                        return (
-                          <div
-                            key={resume.id}
-                            className={cn(
-                              "flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs transition-colors",
-                              isSelected
-                                ? "border-[var(--ink-primary)] bg-[var(--bg-subtle)]"
-                                : "border-[var(--border-hairline)] bg-[var(--bg-surface)]",
-                            )}
+                      <div
+                        className={cn(
+                          "flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs transition-colors",
+                          uploadedResume.id === selectedResumeId
+                            ? "border-[var(--ink-primary)] bg-[var(--bg-subtle)]"
+                            : "border-[var(--border-hairline)] bg-[var(--bg-surface)]",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (uploadedResume.id === selectedResumeId) {
+                              setSelectedResumeId(null);
+                            } else {
+                              setSelectedResumeId(uploadedResume.id);
+                              setCandidateLevel(uploadedResume.detected_level);
+                            }
+                          }}
+                          className="flex flex-1 items-center gap-2 text-left cursor-pointer"
+                        >
+                          <span className="font-medium text-[var(--ink-primary)] truncate">
+                            {uploadedResume.filename}
+                          </span>
+                          <Badge
+                            variant={uploadedResume.id === selectedResumeId ? "accent" : "default"}
                           >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isSelected) {
-                                  setSelectedResumeId(null);
-                                } else {
-                                  setSelectedResumeId(resume.id);
-                                  setCandidateLevel(resume.detected_level);
-                                }
-                              }}
-                              className="flex flex-1 items-center gap-2 text-left cursor-pointer"
-                            >
-                              <span className="font-medium text-[var(--ink-primary)] truncate">
-                                {resume.filename}
-                              </span>
-                              <Badge variant={isSelected ? "accent" : "default"}>
-                                Auto-detected: {LEVEL_LABELS[resume.detected_level] ?? resume.detected_level}
-                              </Badge>
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Delete ${resume.filename}`}
-                              onClick={() => deleteResumeMutation.mutate(resume.id)}
-                              className="text-[var(--ink-secondary)] hover:text-[var(--signal-red)] cursor-pointer px-1"
-                            >
-                              Remove
-                            </button>
-                          </div>
-                        );
-                      })}
+                            Auto-detected:{" "}
+                            {LEVEL_LABELS[uploadedResume.detected_level] ??
+                              uploadedResume.detected_level}
+                          </Badge>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deleteResumeMutation.isPending}
+                          aria-label={`Delete ${uploadedResume.filename}`}
+                          onClick={() => deleteResumeMutation.mutate(uploadedResume.id)}
+                          className="text-[var(--ink-secondary)] hover:text-[var(--signal-red)] cursor-pointer px-1 disabled:opacity-50"
+                        >
+                          Remove
+                        </button>
+                      </div>
                     </div>
                   ) : null}
 

@@ -7,6 +7,7 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { ApiError, authApi } from "../lib/api";
+import { clearUserSessionCache } from "../lib/queryCache";
 
 type AuthMode = "login" | "register";
 
@@ -21,6 +22,7 @@ export function LoginPage() {
   const queryClient = useQueryClient();
 
   const onAuthSuccess = (user: Awaited<ReturnType<typeof authApi.login>>) => {
+    clearUserSessionCache(queryClient);
     queryClient.setQueryData(["auth", "me"], user);
     navigate("/", { replace: true });
   };
