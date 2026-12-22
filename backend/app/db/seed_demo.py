@@ -25,7 +25,7 @@ from app.graphs.post_interview.nodes import compute_letter_grade, compute_overal
 from app.schemas.report import AnnotatedSegment, RetakeComparison
 from app.services.delivery_metrics import align_segment_timestamps, compute_voice_delivery_metrics
 
-DEMO_EMAIL = "demo@studio.local"
+DEMO_EMAIL = "demo@chisel.com"
 DEMO_PASSWORD = "demo1234"
 DEMO_DISPLAY_NAME = "Demo Studio"
 

@@ -4,7 +4,6 @@ import { Link, NavLink, useNavigate } from "react-router-dom";
 import { authApi } from "../../lib/api";
 import { clearUserSessionCache } from "../../lib/queryCache";
 import type { User } from "../../lib/types";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { cn } from "../ui/utils";
 import { BrandMark } from "./BrandMark";
@@ -63,13 +62,13 @@ export function TopNav({ user }: TopNavProps) {
           </nav>
         </div>
 
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 text-sm text-[var(--ink-secondary)]">
-            <span className="font-medium text-[var(--ink-primary)]" data-testid="nav-user-name">
-              {user.display_name}
-            </span>
-            {user.is_demo ? <Badge variant="accent">Demo</Badge> : null}
-          </div>
+        <div className="flex items-center gap-4">
+          <span
+            className="text-sm font-medium text-[var(--ink-primary)]"
+            data-testid="nav-user-name"
+          >
+            {user.display_name}
+          </span>
           <Button
             variant="outline"
             size="sm"

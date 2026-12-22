@@ -43,15 +43,7 @@ export function LoginPage() {
     },
   });
 
-  const demoMutation = useMutation({
-    mutationFn: authApi.demo,
-    onSuccess: onAuthSuccess,
-    onError: (err) => {
-      setErrorMessage(err instanceof ApiError ? err.message : "Unable to enter Demo Studio.");
-    },
-  });
-
-  const isBusy = loginMutation.isPending || registerMutation.isPending || demoMutation.isPending;
+  const isBusy = loginMutation.isPending || registerMutation.isPending;
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -65,11 +57,11 @@ export function LoginPage() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] px-6 py-12">
-      <div className="grid w-full max-w-[880px] overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] md:grid-cols-[1.05fr_1fr]">
-        <div className="flex flex-col justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-8 md:border-b-0 md:border-r md:p-10">
+      <div className="grid w-full max-w-[840px] overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] md:grid-cols-[1.05fr_1fr]">
+        <div className="flex flex-col justify-center border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-8 md:border-b-0 md:border-r md:p-10">
           <div>
             <BrandMark size="lg" />
-            <h1 className="mt-8 font-editorial text-4xl leading-[1.1] text-[var(--ink-primary)]">
+            <h1 className="mt-6 font-editorial text-4xl leading-[1.1] text-[var(--ink-primary)]">
               Sharpen your answers before the room
             </h1>
             <p className="mt-4 text-sm leading-relaxed text-[var(--ink-secondary)]">
@@ -78,16 +70,10 @@ export function LoginPage() {
               trends.
             </p>
           </div>
-
-          <div className="mt-10 border-t border-[var(--border-hairline)] pt-5">
-            <p className="font-mono-tabular text-xs uppercase tracking-wider text-[var(--ink-secondary)]">
-              Editorial Studio · Local Container Stack
-            </p>
-          </div>
         </div>
 
-        <div className="p-8 md:p-10">
-          <div className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
+        <div className="flex flex-col justify-center p-8 md:p-10">
+          <div className="inline-flex self-start rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
             <button
               type="button"
               onClick={() => {
@@ -176,26 +162,6 @@ export function LoginPage() {
                   : "Create Account"}
             </Button>
           </form>
-
-          <div className="my-6 flex items-center gap-3">
-            <div className="h-px flex-1 bg-[var(--border-hairline)]" />
-            <span className="text-xs uppercase tracking-wider text-[var(--ink-secondary)]">or</span>
-            <div className="h-px flex-1 bg-[var(--border-hairline)]" />
-          </div>
-
-          <Button
-            type="button"
-            variant="outline"
-            size="lg"
-            className="w-full"
-            disabled={isBusy}
-            onClick={() => {
-              setErrorMessage(null);
-              demoMutation.mutate();
-            }}
-          >
-            {demoMutation.isPending ? "Entering Demo Studio..." : "Enter Demo Studio"}
-          </Button>
         </div>
       </div>
     </div>

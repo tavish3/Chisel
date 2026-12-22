@@ -24,8 +24,10 @@ test.describe("Chisel End-to-End Verification", () => {
     await expect(brandImg).toBeVisible();
     await expect(page.getByText("Chisel", { exact: true }).first()).toBeVisible();
 
-    // 2. Demo Login -> lands on Studio Hub
-    await page.getByRole("button", { name: /Enter Demo Studio/i }).click();
+    // 2. Sign in with demo account credentials -> lands on Home
+    await page.getByLabel(/^Email$/i).fill("demo@chisel.com");
+    await page.getByLabel(/^Password$/i).fill("demo1234");
+    await page.getByRole("button", { name: /^Sign In$/i }).last().click();
     await expect(page).toHaveURL(/\/$/);
     await expect(page.getByTestId("nav-user-name")).toHaveText("Demo Studio");
     expect(externalFontRequests).toEqual([]);
@@ -117,7 +119,9 @@ test.describe("Chisel End-to-End Verification", () => {
     page,
   }) => {
     await page.goto("/login");
-    await page.getByRole("button", { name: /Enter Demo Studio/i }).click();
+    await page.getByLabel(/^Email$/i).fill("demo@chisel.com");
+    await page.getByLabel(/^Password$/i).fill("demo1234");
+    await page.getByRole("button", { name: /^Sign In$/i }).last().click();
     await expect(page).toHaveURL(/\/$/);
 
     // Open seeded Voice Polish Retake report
