@@ -1387,7 +1387,7 @@ export function ReportPage({ user }: PageProps) {
                       <div>
                         <CardTitle>Voice Delivery &amp; Pacing</CardTitle>
                         <CardDescription>
-                          Deterministic Pass 2 verbatim word-timestamp metrics across core responses.
+                          Speaking pace, filler words, and pause metrics measured from your core answers.
                         </CardDescription>
                       </div>
                       <Badge
