@@ -50,6 +50,19 @@ def _sanitize_coach_feedback(feedback: Any) -> str | None:
     cleaned = strip_prompt_xml_tags(str(feedback))
     return cleaned or None
 
+
+def _coach_feedback_rule(eval_mode: str) -> str:
+    if eval_mode != "coach":
+        return "Evaluation Mode: exam (set coach_feedback to null).\n"
+    return (
+        "Evaluation Mode: coach. Write coach_feedback directly TO the candidate in second "
+        "person ('you'/'your') as a concise 1-2 sentence tip on what worked or how to improve "
+        "their response (even if their message was off-topic, vague, or nonsensical). "
+        "NEVER refer to 'the candidate' in third person, and NEVER write instructions, "
+        "reminders, or stage directions for the interviewer (e.g., never say 'redirect them' "
+        "or 'keep the tone professional').\n"
+    )
+
 _TTS_HYGIENE_RULE = (
     "Never emit raw file paths, URLs, markdown syntax, bullet points, or code blocks/syntax "
     "in interviewer_reply. Keep replies natural, concise, and spoken-friendly."
@@ -419,6 +432,9 @@ async def _generate_hint(
     system_prompt = (
         "You are an interview coach giving a concise, helpful 1-2 sentence nudge without "
         "revealing the full answer.\n"
+        "Address the candidate directly in second person ('you'/'your'). Start straight with "
+        "the nudge—NEVER refer to 'the candidate' in third person and NEVER add meta commentary, "
+        "status notes, or preambles (e.g., never say 'Candidate hasn't replied yet.').\n"
         f"Role: {state.get('target_role') or 'Candidate'} | Round: {state['round_type']} | "
         f"Phase: {state['phase']}\n"
         "If a <scratchpad> block is provided, review the candidate's code, SQL, "
@@ -517,8 +533,7 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
             "You are wrapping up a live interview during the 'Questions for Us?' closing phase.\n"
             f"Persona: {_persona_label(persona)} — {_PERSONA_INSTRUCTIONS.get(persona, '')}\n"
             f"Role: {role_name} | Company Style: {state['company_style']}\n"
-            f"Evaluation Mode: {eval_mode} "
-            "(populate concise coach_feedback ONLY if eval_mode == 'coach', else null).\n"
+            f"{_coach_feedback_rule(eval_mode)}"
             f"Closing questions asked so far: {closing_count} (max 2).\n"
             "Classify the candidate's message as:\n"
             "- 'closing_done': candidate has no more questions / says thanks / wraps up. "
@@ -646,8 +661,7 @@ async def evaluate_turn_and_route(state: LiveInterviewState) -> dict[str, Any]:
         f"Round: {state['round_type']} | Company Style: {state['company_style']} | "
         f"Target Level: {state['target_level']} | Stretch Role Coaching: "
         f"{state['stretch_role_coaching']}\n"
-        f"Evaluation Mode: {eval_mode} "
-        "(populate concise, constructive coach_feedback ONLY if eval_mode == 'coach', else null).\n"
+        f"{_coach_feedback_rule(eval_mode)}"
         f"Current Phase: {phase} | Current Question Index: {q_idx} | "
         f"Current Difficulty Level: {diff_level}/5 | Adaptive Difficulty: {adaptive}\n"
         f"Active Question/Probe: {active_question}\n"

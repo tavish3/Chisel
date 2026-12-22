@@ -2,6 +2,12 @@ from typing import Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, Field
 
+_COACH_FEEDBACK_DESC = (
+    "In coach mode, concise 1-2 sentence feedback addressed directly TO the candidate "
+    "in second person ('you'/'your') on how to improve their response. Never refer to "
+    "'the candidate' in third person or give instructions to the interviewer. In exam mode, null."
+)
+
 
 class TurnDecision(BaseModel):
     """Structured output returned by evaluate_turn_and_route during warmup/core."""
@@ -12,9 +18,9 @@ class TurnDecision(BaseModel):
     clarification_quality: Literal["smart", "neutral", "none"] = "none"
     should_probe: bool
     difficulty_delta: Literal[-1, 0, 1]
-    coach_feedback: str | None = None
     interviewer_reply: str
     adapted_next_question: str | None = None
+    coach_feedback: str | None = Field(default=None, description=_COACH_FEEDBACK_DESC)
 
 
 class ClosingTurnDecision(BaseModel):
@@ -22,7 +28,7 @@ class ClosingTurnDecision(BaseModel):
 
     turn_classification: Literal["closing_question", "closing_done"]
     interviewer_reply: str
-    coach_feedback: str | None = None
+    coach_feedback: str | None = Field(default=None, description=_COACH_FEEDBACK_DESC)
 
 
 class PlannedQuestion(BaseModel):

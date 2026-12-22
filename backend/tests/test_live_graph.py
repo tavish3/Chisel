@@ -797,6 +797,14 @@ async def test_closing_done_fixed_difficulty_and_hint_rephrase_end_early_recover
 
 @pytest.mark.asyncio
 async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery() -> None:
+    # Verify coach_feedback is emitted after interviewer_reply with candidate-facing description
+    for schema_cls in (TurnDecision, ClosingTurnDecision):
+        keys = list(schema_cls.model_json_schema()["properties"].keys())
+        assert keys.index("interviewer_reply") < keys.index("coach_feedback")
+        fb_desc = schema_cls.model_json_schema()["properties"]["coach_feedback"]["description"]
+        assert "second person" in fb_desc
+        assert "Never refer to 'the candidate'" in fb_desc
+
     # 1. TTS & XML tag hygiene strips backticks/bold/headings & prompt delimiter tags cleanly
     raw_tts = "### Approach\nUse `singleflight` and **TTL jitter** — ```python\nx=1\n```"
     assert _sanitize_tts_text(raw_tts) == "Approach\nUse singleflight and TTL jitter — x=1"
@@ -853,6 +861,8 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
 
         async def track_hint(messages, *, thinking_level, structured_schema=None, **_kw):
             observed_levels.append(("hint", thinking_level))
+            assert "directly in second person" in messages[0].content
+            assert "NEVER refer to 'the candidate'" in messages[0].content
             assert "<scratchpad>" in messages[1].content
             return FakeText(
                 "Consider `p99` **latency** from <candidate_answer>your answer</candidate_answer>."
@@ -904,8 +914,10 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
         assert detail_after_429["current_question_index"] == 0
 
         # Retrying the same turn succeeds cleanly on core ("medium") & strips XML tags in feedback
-        async def track_core_normal(_messages, *, thinking_level, structured_schema=None, **_kw):
+        async def track_core_normal(messages, *, thinking_level, structured_schema=None, **_kw):
             observed_levels.append(("core_normal", thinking_level))
+            assert "directly TO the candidate" in messages[0].content
+            assert "NEVER refer to 'the candidate' in third person" in messages[0].content
             return TurnDecision(
                 turn_classification="answer",
                 should_probe=False,
@@ -978,8 +990,10 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
         assert dict(_parse_sse(q2_resp.text))["done"]["current_phase"] == "closing"
 
         # Closing -> thinking_level="low"
-        async def track_closing(_messages, *, thinking_level, structured_schema=None, **_kw):
+        async def track_closing(messages, *, thinking_level, structured_schema=None, **_kw):
             observed_levels.append(("closing", thinking_level))
+            assert "directly TO the candidate" in messages[0].content
+            assert "NEVER refer to 'the candidate' in third person" in messages[0].content
             return ClosingTurnDecision(
                 turn_classification="closing_done",
                 interviewer_reply="Thanks for **joining**, goodbye!",
