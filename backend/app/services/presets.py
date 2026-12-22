@@ -128,14 +128,14 @@ PRESET_BY_ID: dict[str, CuratedPreset] = {p.id: p for p in CURATED_PRESETS}
 PERSONA_OPTIONS: tuple[PersonaOption, ...] = (
     PersonaOption(
         id="friendly_peer",
-        label="Friendly Peer",
+        label="Peer",
         description=(
             "Collaborative senior teammate focused on clear thinking and supportive follow-ups."
         ),
     ),
     PersonaOption(
         id="skeptical_hiring_manager",
-        label="Skeptical Hiring Manager",
+        label="Hiring Manager",
         description="Direct lead who probes assumptions, ownership, and production edge cases.",
     ),
     PersonaOption(
@@ -155,22 +155,22 @@ PERSONA_BY_ID: dict[str, PersonaOption] = {p.id: p for p in PERSONA_OPTIONS}
 COMPANY_STYLE_OPTIONS: tuple[CompanyStyleOption, ...] = (
     CompanyStyleOption(
         id="none",
-        label="Standard / Neutral",
+        label="Standard",
         description="Balanced industry-standard expectations without a specific company rubric.",
     ),
     CompanyStyleOption(
         id="faang_lp",
-        label="FAANG / Leadership Principles",
+        label="Big Tech",
         description="High bar for scale, quantifiable impact, ownership, and structured depth.",
     ),
     CompanyStyleOption(
         id="scrappy_startup",
-        label="Scrappy Startup",
+        label="Startup",
         description="Prioritizes shipping velocity, resourcefulness, and end-to-end ownership.",
     ),
     CompanyStyleOption(
         id="consulting_case",
-        label="Consulting Case",
+        label="Consulting",
         description="MECE structuring, quantitative estimation, and crisp executive synthesis.",
     ),
     CompanyStyleOption(

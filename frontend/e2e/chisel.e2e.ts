@@ -87,7 +87,7 @@ test.describe("Chisel End-to-End Verification", () => {
     await expect(critiqueCard.getByText("What's Missing")).toBeVisible();
     await expect(critiqueCard.getByText("How to Improve")).toBeVisible();
 
-    const rewriteBtn = critiqueCard.getByRole("button", { name: /Rewrite in Your Voice/i });
+    const rewriteBtn = critiqueCard.getByRole("button", { name: /Rewrite in Your Words/i });
     await expect(rewriteBtn).toBeVisible();
     await rewriteBtn.click();
     await expect(critiqueCard.getByText("Your Experience, Tightened")).toBeVisible();

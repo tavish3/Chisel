@@ -29,8 +29,8 @@ interface PageProps {
 }
 
 const PERSONA_NAMES: Record<string, string> = {
-  friendly_peer: "Friendly Peer",
-  skeptical_hiring_manager: "Skeptical Hiring Manager",
+  friendly_peer: "Peer",
+  skeptical_hiring_manager: "Hiring Manager",
   startup_founder: "Startup Founder",
   bar_raiser: "Bar Raiser",
 };
@@ -735,7 +735,7 @@ export function InterviewRoomPage({ user }: PageProps) {
           <CardContent className="space-y-4 p-6">
             <p className="text-sm text-[var(--signal-red)]">{error ?? "Session not found."}</p>
             <Link to="/">
-              <Button variant="outline">Back to Studio Hub</Button>
+              <Button variant="outline">Back to Home</Button>
             </Link>
           </CardContent>
         </Card>
@@ -888,7 +888,7 @@ export function InterviewRoomPage({ user }: PageProps) {
                   <div className="flex items-center gap-2">
                     <Link to="/">
                       <Button variant="outline" size="sm">
-                        Studio Hub
+                        Home
                       </Button>
                     </Link>
                     <Button

@@ -340,9 +340,9 @@ describe("ReportPage", () => {
     expect(qCard.textContent).toContain("HIGH Confidence");
     expect(qCard.textContent).toContain("Scoped stale-read tolerance first");
 
-    // Toggle Rewrite in Your Voice
+    // Toggle Rewrite in Your Words
     expect(screen.queryByText(/After confirming a 5-second stale tolerance/i)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Rewrite in Your Voice/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Rewrite in Your Words/i }));
     expect(screen.getByText(/After confirming a 5-second stale tolerance/i)).toBeTruthy();
   });
 

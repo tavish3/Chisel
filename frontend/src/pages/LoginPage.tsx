@@ -70,10 +70,10 @@ export function LoginPage() {
           <div>
             <BrandMark size="lg" />
             <h1 className="mt-8 font-editorial text-4xl leading-[1.1] text-[var(--ink-primary)]">
-              Sharpen your answers before the room.
+              Sharpen your answers before the room
             </h1>
             <p className="mt-4 text-sm leading-relaxed text-[var(--ink-secondary)]">
-              Practice realistic technical, behavioral, and case interviews in voice or text—then
+              Practice realistic technical, behavioral, and case interviews in voice or text, then
               review evidence-backed rubric critiques, rewrites in your own voice, and readiness
               trends.
             </p>
@@ -94,11 +94,10 @@ export function LoginPage() {
                 setMode("login");
                 setErrorMessage(null);
               }}
-              className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                mode === "login"
+              className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${mode === "login"
                   ? "bg-[var(--bg-surface)] text-[var(--ink-primary)]"
                   : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-              }`}
+                }`}
             >
               Sign In
             </button>
@@ -108,11 +107,10 @@ export function LoginPage() {
                 setMode("register");
                 setErrorMessage(null);
               }}
-              className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                mode === "register"
+              className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${mode === "register"
                   ? "bg-[var(--bg-surface)] text-[var(--ink-primary)]"
                   : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-              }`}
+                }`}
             >
               Create Account
             </button>

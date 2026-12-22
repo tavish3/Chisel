@@ -20,7 +20,7 @@ const SAMPLE_PRESETS: PresetsResponse = {
   personas: [
     {
       id: "friendly_peer",
-      label: "Friendly Peer",
+      label: "Peer",
       description: "Warm collaborative peer.",
       voice_name: "",
       style: "",

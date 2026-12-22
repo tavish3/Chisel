@@ -87,7 +87,7 @@ export function HomePage({ user }: PageProps) {
             </h1>
             <p className="mx-auto max-w-[560px] text-sm text-[var(--ink-secondary)]">
               Calibrate a focused mock round against your resume, target job description, or one
-              of six curated studio presets.
+              of six curated presets.
             </p>
           </div>
 
@@ -98,7 +98,7 @@ export function HomePage({ user }: PageProps) {
             <Input
               value={topicInput}
               onChange={(e) => setTopicInput(e.target.value)}
-              placeholder="e.g., Senior Backend Engineer — distributed caching, SQL, reliability..."
+              placeholder="e.g., Senior Backend Engineer: distributed caching, SQL, reliability..."
               aria-label="Interview topic or target role"
               className="border-0 bg-transparent focus-visible:ring-0"
             />
@@ -111,7 +111,7 @@ export function HomePage({ user }: PageProps) {
         <section className="space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="font-editorial text-2xl text-[var(--ink-primary)]">
-              Curated Studio Presets
+              Curated Presets
             </h2>
             <Link
               to="/setup"

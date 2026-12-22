@@ -14,7 +14,7 @@ interface TopNavProps {
 }
 
 const navItems = [
-  { to: "/", label: "Studio", end: true },
+  { to: "/", label: "Home", end: true },
   { to: "/setup", label: "New Session", end: false },
   { to: "/history", label: "History", end: false },
   { to: "/trends", label: "Trends", end: false },

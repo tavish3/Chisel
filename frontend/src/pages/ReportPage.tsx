@@ -52,8 +52,8 @@ const ROUND_LABELS: Record<string, string> = {
 };
 
 const PERSONA_LABELS: Record<string, string> = {
-  friendly_peer: "Friendly Peer",
-  skeptical_hiring_manager: "Skeptical Hiring Manager",
+  friendly_peer: "Peer",
+  skeptical_hiring_manager: "Hiring Manager",
   startup_founder: "Startup Founder",
   bar_raiser: "Bar Raiser",
 };
@@ -249,7 +249,7 @@ function QuestionCritiqueCard({
             size="sm"
             onClick={() => setShowRewrite((prev) => !prev)}
           >
-            {showRewrite ? "Hide Rewrite in Your Voice" : "Rewrite in Your Voice"}
+            {showRewrite ? "Hide Rewrite in Your Words" : "Rewrite in Your Words"}
           </Button>
 
           {showRewrite ? (
@@ -534,7 +534,7 @@ export function ReportPage({ user }: PageProps) {
               {fetchError instanceof ApiError ? fetchError.message : "Could not load session report."}
             </p>
             <Link to="/">
-              <Button variant="outline">Back to Studio Hub</Button>
+              <Button variant="outline">Back to Home</Button>
             </Link>
           </CardContent>
         </Card>
@@ -584,7 +584,7 @@ export function ReportPage({ user }: PageProps) {
               <Button>Configure New Interview</Button>
             </Link>
             <Link to="/">
-              <Button variant="outline">Back to Studio Hub</Button>
+              <Button variant="outline">Back to Home</Button>
             </Link>
           </CardContent>
         </Card>
@@ -612,7 +612,7 @@ export function ReportPage({ user }: PageProps) {
               {retryMutation.isPending ? "Retrying Evaluation..." : "Retry Evaluation"}
             </Button>
             <Link to="/">
-              <Button variant="outline">Back to Studio Hub</Button>
+              <Button variant="outline">Back to Home</Button>
             </Link>
           </CardContent>
         </Card>
@@ -1349,8 +1349,8 @@ export function ReportPage({ user }: PageProps) {
                               >
                                 {run.text}
                                 {run.segment.start_ms !== null &&
-                                run.segment.start_ms !== undefined &&
-                                audioTurnIndexSet.has(turn.turn_index) ? (
+                                  run.segment.start_ms !== undefined &&
+                                  audioTurnIndexSet.has(turn.turn_index) ? (
                                   <span className="ml-1 font-mono-tabular text-[10px] opacity-75">
                                     [{formatMs(run.segment.start_ms)}]
                                   </span>
@@ -1498,7 +1498,7 @@ export function ReportPage({ user }: PageProps) {
                     </CardHeader>
                     <CardContent className="space-y-3">
                       {report.voice_delivery_metrics.long_silences.length === 0 &&
-                      report.voice_delivery_metrics.rambling_turn_indices.length === 0 ? (
+                        report.voice_delivery_metrics.rambling_turn_indices.length === 0 ? (
                         <p className="text-xs text-[var(--signal-green)]">
                           No extended silences or rambling turns flagged.
                         </p>

@@ -135,7 +135,7 @@ export function SetupPage({ user }: PageProps) {
       setSelectedResumeId(uploaded.id);
       setCandidateLevel(uploaded.detected_level);
       if (prevId && prevId !== uploaded.id) {
-        void resumesApi.remove(prevId).catch(() => {});
+        void resumesApi.remove(prevId).catch(() => { });
       }
     },
     onError: (err) => {
@@ -184,10 +184,10 @@ export function SetupPage({ user }: PageProps) {
 
   const hasAnyContext = Boolean(
     presetId ||
-      topic.trim() ||
-      jdText.trim() ||
-      customDescription.trim() ||
-      selectedResumeId,
+    topic.trim() ||
+    jdText.trim() ||
+    customDescription.trim() ||
+    selectedResumeId,
   );
 
   const isStretchRole = CANDIDATE_RANK[candidateLevel] < TARGET_RANK[targetLevel];
@@ -303,7 +303,7 @@ export function SetupPage({ user }: PageProps) {
                     />
                     <p className="text-xs text-[var(--ink-secondary)]">
                       {uploadMutation.isPending
-                        ? "Parsing resume with Gemini 3.5 Flash-Lite..."
+                        ? "Parsing resume..."
                         : "Drop a PDF or DOCX resume here, or browse from disk."}
                     </p>
                     <Button
@@ -690,7 +690,7 @@ export function SetupPage({ user }: PageProps) {
                   <label className="flex items-center justify-between gap-3 text-sm cursor-pointer">
                     <div>
                       <span className="font-medium text-[var(--ink-primary)]">
-                        1-Question Warm-Up
+                        Introduction
                       </span>
                       <p className="text-xs text-[var(--ink-secondary)]">
                         Unscored &ldquo;Tell me about yourself&rdquo; opener before core questions.
