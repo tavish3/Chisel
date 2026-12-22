@@ -177,11 +177,6 @@ export function SetupPage({ user }: PageProps) {
     [presetsData, roundType],
   );
 
-  const activePreset = useMemo(
-    () => presetsData?.presets.find((p) => p.id === presetId) ?? null,
-    [presetsData, presetId],
-  );
-
   const hasAnyContext = Boolean(
     presetId ||
     topic.trim() ||
@@ -244,19 +239,6 @@ export function SetupPage({ user }: PageProps) {
               Design your interview round
             </h1>
           </div>
-          {activePreset ? (
-            <div className="flex items-center gap-2 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs">
-              <span className="text-[var(--ink-secondary)]">Preset:</span>
-              <span className="font-medium text-[var(--ink-primary)]">{activePreset.name}</span>
-              <button
-                type="button"
-                onClick={() => setPresetId(null)}
-                className="ml-1 text-[var(--accent-primary)] hover:underline cursor-pointer"
-              >
-                Clear
-              </button>
-            </div>
-          ) : null}
         </div>
 
         <div className="grid gap-6 lg:grid-cols-12">
