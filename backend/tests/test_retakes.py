@@ -198,8 +198,6 @@ async def _seed_parent_session(
                             "whats_good": "Direct framing.",
                             "whats_missing": f"Missing failover metrics on Q{q_idx + 1}.",
                             "how_to_improve": "Quantify shard rebalance latency.",
-                            "confidence": "high",
-                            "confidence_reason": "Clear core explanation.",
                             "timed_out": False,
                             "timeout_diagnosis": None,
                             "own_voice_rewrite": "Tightened answer.",
@@ -476,8 +474,6 @@ async def test_retake_start_plan_session_and_retake_comparison_eval() -> None:
                             whats_good="Quantified failover latency.",
                             whats_missing="Mentioned replica lag budget briefly.",
                             how_to_improve="Discuss quorum loss edge cases.",
-                            confidence="high",
-                            confidence_reason="Concrete metrics provided.",
                         )
                     ],
                 )

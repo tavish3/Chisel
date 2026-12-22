@@ -436,8 +436,7 @@ async def rubric_evidence_grader(state: PostInterviewState) -> dict[str, Any]:
         "concrete timeout_diagnosis explaining pacing/structure issues; otherwise set "
         "timed_out=false and timeout_diagnosis=null.\n"
         "5. Provide a verbatim substring from that question's candidate core turns as "
-        "evidence_quote, plus whats_good, whats_missing, how_to_improve, confidence "
-        "(high|medium|low), and confidence_reason.\n"
+        "evidence_quote, plus whats_good, whats_missing, and how_to_improve.\n"
         "6. If stretch_role_coaching is True, grade strictly against target_level expectations "
         "while tailoring whats_missing/how_to_improve to bridge the seniority gap.\n"
         "7. For closing_questions_grade: "
@@ -552,8 +551,6 @@ async def rubric_evidence_grader(state: PostInterviewState) -> dict[str, Any]:
                     "how_to_improve": (
                         "Structure the answer around clear trade-offs and measurable outcomes."
                     ),
-                    "confidence": "low",
-                    "confidence_reason": "Limited response detail returned during grading.",
                     "timed_out": q_timed_out,
                     "timeout_diagnosis": _DEFAULT_TIMEOUT_DIAGNOSIS if q_timed_out else None,
                 }
@@ -890,8 +887,6 @@ async def retake_diff_and_synthesize(state: PostInterviewState) -> dict[str, Any
             whats_good=strip_prompt_xml_tags(str(qg.get("whats_good") or "")),
             whats_missing=strip_prompt_xml_tags(str(qg.get("whats_missing") or "")),
             how_to_improve=strip_prompt_xml_tags(str(qg.get("how_to_improve") or "")),
-            confidence=qg.get("confidence") or "medium",
-            confidence_reason=strip_prompt_xml_tags(str(qg.get("confidence_reason") or "")),
             timed_out=bool(qg.get("timed_out", False)),
             timeout_diagnosis=(
                 strip_prompt_xml_tags(str(qg["timeout_diagnosis"]))

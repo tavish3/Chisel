@@ -183,8 +183,6 @@ function makeSession(overrides: Partial<SessionDetailResponse> = {}): SessionDet
           whats_good: "Scoped stale-read tolerance first and cited singleflight.",
           whats_missing: "Did not mention consistent hashing failover.",
           how_to_improve: "Detail shard rebalancing under node loss.",
-          confidence: "high",
-          confidence_reason: "Direct architecture + concrete latency metric.",
           timed_out: false,
           timeout_diagnosis: null,
           own_voice_rewrite:
@@ -337,7 +335,6 @@ describe("ReportPage", () => {
 
     const qCard = screen.getByTestId("question-critique-0");
     expect(qCard.textContent).toContain("1 Smart Clarification");
-    expect(qCard.textContent).toContain("HIGH Confidence");
     expect(qCard.textContent).toContain("Scoped stale-read tolerance first");
 
     // Toggle Rewrite in Your Words

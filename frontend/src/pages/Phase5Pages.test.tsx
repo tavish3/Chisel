@@ -133,8 +133,6 @@ function makeReportSession(overrides: Partial<SessionDetailResponse> = {}): Sess
           whats_good: "Concrete metric.",
           whats_missing: "LFU comparison.",
           how_to_improve: "Contrast LFU vs LRU memory overhead.",
-          confidence: "high",
-          confidence_reason: "Direct response.",
           timed_out: false,
           timeout_diagnosis: null,
           own_voice_rewrite: "Tightened answer.",

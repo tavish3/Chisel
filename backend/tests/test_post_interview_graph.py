@@ -344,8 +344,6 @@ async def test_post_interview_graph_semaphore_fuzzy_snap_timeout_and_checklist_d
                                 ),
                                 whats_missing="Mention hot-key replication.",
                                 how_to_improve="Add shard-key salting strategy.",
-                                confidence="high",
-                                confidence_reason="Specific architecture and metrics.",
                                 timed_out=False,
                                 timeout_diagnosis="Should be cleared because Q0 did not time out",
                             ),
@@ -360,8 +358,6 @@ async def test_post_interview_graph_semaphore_fuzzy_snap_timeout_and_checklist_d
                                 whats_good="Identified consistent lock ordering.",
                                 whats_missing="Did not finish jittered backoff explanation.",
                                 how_to_improve="Lead with deadlock prevention pattern first.",
-                                confidence="medium",
-                                confidence_reason="Timed out before full completion.",
                                 # Deliberately wrong; node must enforce True from core turn!
                                 timed_out=False,
                                 timeout_diagnosis="Answer cut off while outlining retry backoff.",

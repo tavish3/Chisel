@@ -575,10 +575,6 @@ async def _seed_voice_pair(db: AsyncSession, user_id: uuid.UUID, now: datetime) 
                     "how_to_improve": (
                         "Quote exact latency percentiles and explain worker pool limits."
                     ),
-                    "confidence": "high",
-                    "confidence_reason": (
-                        "Clear diagnostic sequence despite vague outcome phrasing."
-                    ),
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -600,8 +596,6 @@ async def _seed_voice_pair(db: AsyncSession, user_id: uuid.UUID, now: datetime) 
                         "Did not specify stale-while-revalidate window or fallback behavior."
                     ),
                     "how_to_improve": "Quantify read QPS reduction and Redis failover bounds.",
-                    "confidence": "high",
-                    "confidence_reason": "Direct architectural description.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -622,8 +616,6 @@ async def _seed_voice_pair(db: AsyncSession, user_id: uuid.UUID, now: datetime) 
                     "how_to_improve": (
                         "Explain how deterministic row-lock ordering prevents 40P01 cycles."
                     ),
-                    "confidence": "high",
-                    "confidence_reason": "Practical Postgres operational knowledge.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1004,8 +996,6 @@ async def _seed_voice_pair(db: AsyncSession, user_id: uuid.UUID, now: datetime) 
                     ),
                     "whats_missing": "Could mention memory ceiling alarms on worker pool overflow.",
                     "how_to_improve": "Specify 429 shedding threshold when queue depth saturates.",
-                    "confidence": "high",
-                    "confidence_reason": "Clear metrics and bounded design.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1027,8 +1017,6 @@ async def _seed_voice_pair(db: AsyncSession, user_id: uuid.UUID, now: datetime) 
                     ),
                     "whats_missing": "Maximum replica lag bound during failover.",
                     "how_to_improve": "State exact stale TTL ceiling for stale-while-revalidate.",
-                    "confidence": "high",
-                    "confidence_reason": "Strong architectural synthesis.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1051,8 +1039,6 @@ async def _seed_voice_pair(db: AsyncSession, user_id: uuid.UUID, now: datetime) 
                         "Lock_timeout guardrail during CONCURRENTLY metadata validation."
                     ),
                     "how_to_improve": "Mention setting lock_timeout = '2s' before index creation.",
-                    "confidence": "high",
-                    "confidence_reason": "Complete and production-grounded response.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1371,8 +1357,6 @@ async def _seed_text_sessions(db: AsyncSession, user_id: uuid.UUID, now: datetim
                     "whats_good": "Scoped live constraints first and quantified lag + 98% outcome.",
                     "whats_missing": "Explicit rollback criteria during dual-write shadow checks.",
                     "how_to_improve": "State exact parity mismatch threshold that triggers abort.",
-                    "confidence": "high",
-                    "confidence_reason": "Rich technical and STAR detail.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1395,8 +1379,6 @@ async def _seed_text_sessions(db: AsyncSession, user_id: uuid.UUID, now: datetim
                     "how_to_improve": (
                         "Include the specific concession you offered the partner team."
                     ),
-                    "confidence": "high",
-                    "confidence_reason": "Clear alignment story.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1417,8 +1399,6 @@ async def _seed_text_sessions(db: AsyncSession, user_id: uuid.UUID, now: datetim
                     ),
                     "whats_missing": "Total time to recovery (TTR) and customer impact metric.",
                     "how_to_improve": "Quantify how quickly replica lag dropped back under SLO.",
-                    "confidence": "medium",
-                    "confidence_reason": "Strong triage actions; recovery duration omitted.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1704,8 +1684,6 @@ async def _seed_text_sessions(db: AsyncSession, user_id: uuid.UUID, now: datetim
                     "whats_good": "Separated internal release issues from external PSP latency.",
                     "whats_missing": "Cohort split between new vs returning buyers.",
                     "how_to_improve": "Ask about traffic mix shifts upfront before hypothesizing.",
-                    "confidence": "high",
-                    "confidence_reason": "Clear diagnostic breakdown after one hint.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1723,8 +1701,6 @@ async def _seed_text_sessions(db: AsyncSession, user_id: uuid.UUID, now: datetim
                     "how_to_improve": (
                         "Subtract payment processing fee delta across migrated volume."
                     ),
-                    "confidence": "high",
-                    "confidence_reason": "Explicit arithmetic steps provided.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (
@@ -1745,8 +1721,6 @@ async def _seed_text_sessions(db: AsyncSession, user_id: uuid.UUID, now: datetim
                     ),
                     "whats_missing": "Minimum sample size / power horizon for 14-day window.",
                     "how_to_improve": "Confirm statistical power before expanding from 10% to 50%.",
-                    "confidence": "high",
-                    "confidence_reason": "Practical staged rollout criteria.",
                     "timed_out": False,
                     "timeout_diagnosis": None,
                     "own_voice_rewrite": (

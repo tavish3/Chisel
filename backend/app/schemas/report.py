@@ -19,8 +19,6 @@ class QuestionGradeOutput(BaseModel):
     whats_good: str
     whats_missing: str
     how_to_improve: str
-    confidence: Literal["high", "medium", "low"]
-    confidence_reason: str
     timed_out: bool = False
     timeout_diagnosis: str | None = None
 

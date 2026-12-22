@@ -152,13 +152,6 @@ function QuestionCritiqueCard({
     (t) => t.speaker === "interviewer" && t.action_type === "probe",
   ).length;
 
-  const confidenceVariant =
-    evaluation.confidence === "high"
-      ? "success"
-      : evaluation.confidence === "medium"
-        ? "warning"
-        : "danger";
-
   return (
     <Card data-testid={`question-critique-${evaluation.question_index}`}>
       <CardHeader className="border-b border-[var(--border-hairline)] pb-4">
@@ -168,9 +161,6 @@ function QuestionCritiqueCard({
               <span className="font-mono-tabular text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
                 Question {evaluation.question_index + 1}
               </span>
-              <Badge variant={confidenceVariant}>
-                {evaluation.confidence.toUpperCase()} Confidence
-              </Badge>
               {evaluation.timed_out ? <Badge variant="warning">Timed Out</Badge> : null}
               {smartClarifications > 0 ? (
                 <Badge variant="success">
@@ -186,7 +176,6 @@ function QuestionCritiqueCard({
             <h3 className="font-editorial text-2xl leading-snug text-[var(--ink-primary)]">
               {evaluation.question_text}
             </h3>
-            <p className="text-xs text-[var(--ink-secondary)]">{evaluation.confidence_reason}</p>
           </div>
           <div className="shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-right">
             <div className="text-[11px] uppercase tracking-wider text-[var(--ink-secondary)]">

@@ -470,8 +470,6 @@ async def test_post_interview_voice_runs_pass2_only_on_core_and_aligns_segments(
                         whats_good="Cited concrete latency reduction.",
                         whats_missing="Eviction strategy.",
                         how_to_improve="Mention LFU vs LRU.",
-                        confidence="high",
-                        confidence_reason="Clear metric.",
                     )
                 ],
             )

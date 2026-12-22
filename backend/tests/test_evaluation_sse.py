@@ -141,8 +141,6 @@ async def _mock_post_interview_llm(
                     whats_good="Clear trade-offs.",
                     whats_missing="Eviction metrics.",
                     how_to_improve="Mention LFU vs LRU hit rate.",
-                    confidence="high",
-                    confidence_reason="Concrete answer.",
                 )
             ],
         )

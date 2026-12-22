@@ -255,8 +255,6 @@ export interface QuestionEvaluation {
   whats_good: string;
   whats_missing: string;
   how_to_improve: string;
-  confidence: "high" | "medium" | "low";
-  confidence_reason: string;
   timed_out: boolean;
   timeout_diagnosis: string | null;
   own_voice_rewrite: string;
