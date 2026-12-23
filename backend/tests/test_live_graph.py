@@ -1018,3 +1018,87 @@ async def test_flash_lite_thinking_levels_tts_sanitization_and_429_turn_recovery
             ("closing", "low"),
         ]
 
+
+@pytest.mark.asyncio
+async def test_failed_turn_does_not_replay_stale_pending_input() -> None:
+    async with _live_app_client() as (client, _uid, created_ids, _cp):
+        sid = await _create_session(client, created_ids, eval_mode="coach", warmup_enabled=False)
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
+            new=AsyncMock(return_value=_sample_plan(2)),
+        ):
+            await client.post(f"/api/sessions/{sid}/start")
+
+        class ServiceUnavailableError(Exception):
+            status_code = 503
+
+        # 1. Fail Q0 answer with 503 UNAVAILABLE (distinct from 429 rate limit)
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
+            new=AsyncMock(side_effect=ServiceUnavailableError("503 UNAVAILABLE")),
+        ):
+            fail_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "STALE_FAILED_ANSWER"},
+            )
+        assert fail_resp.status_code == 200
+        fail_events = _parse_sse(fail_resp.text)
+        assert fail_events[0][0] == "error"
+        assert fail_events[0][1]["status"] == 503
+        assert "temporarily unavailable" in fail_events[0][1]["message"].lower()
+        assert "rate limit" not in fail_events[0][1]["message"].lower()
+
+        snap = await app.state.live_interview_graph.aget_state(
+            {"configurable": {"thread_id": f"session:{sid}"}}
+        )
+        assert "evaluate_turn_and_route" in snap.next
+        assert snap.values["pending_turn_input"]["text"] == "STALE_FAILED_ANSWER"
+
+        # 2. Retry with edited answer -> LLM must receive NEW text, not STALE_FAILED_ANSWER
+        async def check_edited_answer(messages, **_kw):
+            assert "UPDATED_RETRY_ANSWER" in messages[1].content
+            assert "STALE_FAILED_ANSWER" not in messages[1].content
+            return TurnDecision(
+                turn_classification="answer",
+                should_probe=False,
+                difficulty_delta=0,
+                interviewer_reply="Next: Core Question 1.",
+            )
+
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
+            side_effect=check_edited_answer,
+        ):
+            edited_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "UPDATED_RETRY_ANSWER"},
+            )
+        assert edited_resp.status_code == 200
+        edited_events = dict(_parse_sse(edited_resp.text))
+        assert edited_events["done"]["current_question_index"] == 1
+
+        # 3. Fail Q1 answer with 503, then send end_early -> must exit immediately with NO LLM call
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
+            new=AsyncMock(side_effect=ServiceUnavailableError("503 UNAVAILABLE")),
+        ):
+            fail_q1 = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "answer", "text": "STALE_Q1_ANSWER"},
+            )
+        assert _parse_sse(fail_q1.text)[0][0] == "error"
+
+        with patch(
+            "app.graphs.live_interview.nodes.ainvoke_with_retry",
+            new=AsyncMock(side_effect=AssertionError("end_early must not replay stale answer!")),
+        ):
+            end_resp = await client.post(
+                f"/api/sessions/{sid}/turn",
+                data={"action_type": "end_early"},
+            )
+        assert end_resp.status_code == 200
+        end_events = _parse_sse(end_resp.text)
+        assert all(name != "interviewer_text" for name, _ in end_events)
+        assert dict(end_events)["session_ended"] == {"status": "evaluating", "has_report": True}
+        assert dict(end_events)["done"]["current_phase"] == "finished"
+

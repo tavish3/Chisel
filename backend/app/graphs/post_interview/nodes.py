@@ -29,6 +29,7 @@ from app.schemas.report import (
 from app.services.delivery_metrics import (
     align_segment_timestamps,
     compute_voice_delivery_metrics,
+    detect_audio_silences,
 )
 from app.services.gemini_client import (
     UNTRUSTED_XML_BOUNDARY,
@@ -341,6 +342,7 @@ async def audio_delivery_analysis(state: PostInterviewState) -> dict[str, Any]:
     turns = [dict(t) for t in (state.get("turns") or [])]
     verbatim_texts_by_turn: dict[int, str] = {}
     timestamps_to_persist: dict[int, list[dict[str, Any]]] = {}
+    acoustic_silences_by_turn: dict[int, list[dict[str, int]]] = {}
 
     for turn in turns:
         if turn.get("phase") != "core" or turn.get("speaker") != "candidate":
@@ -350,14 +352,21 @@ async def audio_delivery_analysis(state: PostInterviewState) -> dict[str, Any]:
         if not audio_path:
             continue
 
-        if turn.get("word_timestamps"):
-            continue
-
         try:
             abs_path = storage_provider.resolve_path(str(audio_path))
         except ValueError:
             continue
         if not abs_path.is_file():
+            continue
+
+        detected_silences = await detect_audio_silences(
+            abs_path,
+            duration_sec=turn.get("duration_sec"),
+        )
+        if detected_silences is not None:
+            acoustic_silences_by_turn[turn_idx] = detected_silences
+
+        if turn.get("word_timestamps"):
             continue
 
         pass2 = await transcribe_verbatim_with_timestamps(abs_path)
@@ -394,6 +403,7 @@ async def audio_delivery_analysis(state: PostInterviewState) -> dict[str, Any]:
         round_type=state["round_type"],
         time_limit_sec=time_limit_sec,
         verbatim_texts_by_turn=verbatim_texts_by_turn,
+        acoustic_silences_by_turn=acoustic_silences_by_turn,
     )
     return {
         "turns": turns,

@@ -270,3 +270,63 @@ async def test_checklist_list_filter_patch_delete_and_ownership() -> None:
         assert (await client_a.delete(f"/api/checklist/{id_pm}")).status_code == 204
         remaining = (await client_a.get("/api/checklist")).json()
         assert [i["id"] for i in remaining] == [str(id_be)]
+
+
+@pytest.mark.asyncio
+async def test_story_auto_star_maps_gemini_503_to_clean_retryable_503() -> None:
+    async with _authed_clients() as (client_a, _client_b, uid_a, _uid_b):
+        async with async_session_maker() as db:
+            sess = InterviewSession(
+                user_id=uid_a,
+                target_role="Backend Engineer",
+                title="BE — Technical",
+                status="completed",
+                modality="text",
+                eval_mode="exam",
+                round_type="technical",
+                persona="friendly_peer",
+                company_style="none",
+                candidate_level="mid",
+                target_level="mid",
+            )
+            db.add(sess)
+            await db.flush()
+            turn = SessionTurn(
+                session_id=sess.id,
+                turn_index=0,
+                phase="core",
+                question_index=0,
+                speaker="candidate",
+                action_type="answer",
+                transcript="Built a distributed lock with Redis.",
+            )
+            db.add(turn)
+            await db.commit()
+            turn_id = turn.id
+
+        class ServiceUnavailableError(Exception):
+            status_code = 503
+
+        with patch(
+            "app.api.stories.ainvoke_with_retry",
+            new=AsyncMock(side_effect=ServiceUnavailableError("{'error': {'code': 503}}")),
+        ):
+            resp = await client_a.post(
+                "/api/stories",
+                json={"source_turn_id": str(turn_id)},
+            )
+        assert resp.status_code == 503
+        detail = resp.json()["detail"]
+        assert "temporarily unavailable" in detail.lower()
+        assert "{'error'" not in detail
+
+        with patch(
+            "app.api.stories.ainvoke_with_retry",
+            new=AsyncMock(side_effect=RuntimeError("internal secret traceback")),
+        ):
+            err_resp = await client_a.post(
+                "/api/stories",
+                json={"source_turn_id": str(turn_id)},
+            )
+        assert err_resp.status_code == 502
+        assert "internal secret" not in err_resp.json()["detail"]

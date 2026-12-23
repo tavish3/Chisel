@@ -428,3 +428,47 @@ async def test_gemini_client_guardrails_backoff_and_structured_retry() -> None:
         )
     assert schema_attempts == 2
     assert parsed_out.matched_skills == ["Python"]
+
+
+@pytest.mark.asyncio
+async def test_resume_upload_maps_gemini_503_to_clean_retryable_503() -> None:
+    class ServiceUnavailableError(Exception):
+        status_code = 503
+
+    docx_bytes = _make_docx_bytes("Alex Rivera\nBackend Engineer")
+    async with _authed_client() as (client, _uid):
+        with patch(
+            "app.api.resumes.parse_resume_bytes",
+            new=AsyncMock(side_effect=ServiceUnavailableError("{'error': {'code': 503}}")),
+        ):
+            resp = await client.post(
+                "/api/resumes/upload",
+                files={
+                    "file": (
+                        "resume.docx",
+                        docx_bytes,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+            )
+        assert resp.status_code == 503
+        detail = resp.json()["detail"]
+        assert "temporarily unavailable" in detail.lower()
+        assert "{'error'" not in detail
+
+        with patch(
+            "app.api.resumes.parse_resume_bytes",
+            new=AsyncMock(side_effect=RuntimeError("raw parser boom")),
+        ):
+            err_resp = await client.post(
+                "/api/resumes/upload",
+                files={
+                    "file": (
+                        "resume.docx",
+                        docx_bytes,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+            )
+        assert err_resp.status_code == 502
+        assert "raw parser boom" not in err_resp.json()["detail"]

@@ -1,3 +1,4 @@
+import logging
 import uuid
 from typing import Annotated
 
@@ -19,8 +20,12 @@ from app.schemas.story_bank import (
 from app.services.gemini_client import (
     UNTRUSTED_XML_BOUNDARY,
     ainvoke_with_retry,
+    format_gemini_error_message,
+    is_rate_limit_error,
     strip_prompt_xml_tags,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/stories", tags=["stories"])
 
@@ -147,9 +152,20 @@ async def create_story(
             structured_schema=AutoStarStoryOutput,
         )
     except Exception as exc:
+        if is_rate_limit_error(exc):
+            logger.warning(
+                "Story extraction hit transient Gemini error for turn %s: %s",
+                turn.id,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=format_gemini_error_message(exc, "extracting this story"),
+            ) from exc
+        logger.exception("Story extraction failed for turn %s", turn.id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Story extraction failed: {exc}",
+            detail="Could not extract a STAR story right now. Please try again.",
         ) from exc
 
     merged_tags = payload.tags if payload.tags else _clean_tags(

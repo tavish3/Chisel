@@ -25,6 +25,7 @@ from app.services.delivery_metrics import (
     align_segment_timestamps,
     compute_turn_speaking_duration_sec,
     compute_voice_delivery_metrics,
+    parse_silencedetect_output,
 )
 from app.services.stt_service import (
     Pass2TranscriptionResult,
@@ -561,3 +562,91 @@ async def test_post_interview_voice_runs_pass2_only_on_core_and_aligns_segments(
         async with async_session_maker() as db:
             await db.execute(delete(User).where(User.id == user_id))
             await db.commit()
+
+
+def test_acoustic_silence_parsing_absorbed_gaps_and_summary_copy() -> None:
+    stderr = "\n".join(
+        [
+            "[silencedetect @ 0x1] silence_start: 0.00",
+            "[silencedetect @ 0x1] silence_end: 0.65 | silence_duration: 0.65",
+            "[silencedetect @ 0x1] silence_start: 1.40",
+            "[silencedetect @ 0x1] silence_end: 4.40 | silence_duration: 3.00",
+            "[silencedetect @ 0x1] silence_start: 5.10",
+            "[silencedetect @ 0x1] silence_end: 5.55 | silence_duration: 0.45",
+            "[silencedetect @ 0x1] silence_start: 6.20",
+            "[silencedetect @ 0x1] silence_end: 9.80 | silence_duration: 3.60",
+            "[silencedetect @ 0x1] silence_start: 10.00",
+        ]
+    )
+    parsed = parse_silencedetect_output(stderr, duration_sec=9.82)
+    # Leading (0.00..0.65), trailing near EOF (6.20..9.80), and unclosed (10.00) must be dropped.
+    assert parsed == [
+        {"start_ms": 1400, "end_ms": 4400, "duration_ms": 3000},
+        {"start_ms": 5100, "end_ms": 5550, "duration_ms": 450},
+    ]
+
+    # Simulate gemini-transcribe-1 absorbing silences into preceding/following word spans:
+    # - 3.0s silence [1400..4400] absorbed at end of "answer" [880..4800] -> before "like"
+    # - 0.45s silence [5100..5550] absorbed at start of "actually" [5100..5900] -> before "actually"
+    wt = [
+        {"word": "First", "start_ms": 650, "end_ms": 880},
+        {"word": "answer", "start_ms": 880, "end_ms": 4800},
+        {"word": "like", "start_ms": 4800, "end_ms": 5100},
+        {"word": "actually", "start_ms": 5100, "end_ms": 5900},
+        {"word": "done", "start_ms": 5900, "end_ms": 6200},
+    ]
+    metrics = compute_voice_delivery_metrics(
+        [
+            {
+                "turn_index": 1,
+                "phase": "core",
+                "speaker": "candidate",
+                "transcript": "First answer like actually done",
+                "word_timestamps": wt,
+                "duration_sec": 9.82,
+                "timed_out": False,
+            }
+        ],
+        round_type="technical",
+        time_limit_sec=120,
+        acoustic_silences_by_turn={1: parsed},
+    )
+    assert metrics.long_silences == [{"turn_index": 1, "start_ms": 1400, "duration_ms": 3000}]
+    assert metrics.filler_breakdown == {"like": 1, "actually": 1}
+    assert metrics.total_filler_count == 2
+    assert "((" not in metrics.summary and "))" not in metrics.summary
+
+    # Verify summary has no nested parentheses for optimal / rushing / dragging WPM bands
+    for word_count, expected_pace in ((20, "dragging"), (30, "optimal"), (45, "rushing")):
+        words = [
+            {
+                "word": f"w{i}",
+                "start_ms": i * (15000 // word_count),
+                "end_ms": (i + 1) * (15000 // word_count),
+            }
+            for i in range(word_count)
+        ]
+        m = compute_voice_delivery_metrics(
+            [
+                {
+                    "turn_index": 1,
+                    "phase": "core",
+                    "speaker": "candidate",
+                    "transcript": " ".join(w["word"] for w in words),
+                    "word_timestamps": words,
+                    "duration_sec": 15.0,
+                    "timed_out": False,
+                }
+            ],
+            round_type="technical",
+            time_limit_sec=120,
+        )
+        assert m.pace_assessment == expected_pace
+        # No nested parentheses inside summary
+        depth = 0
+        for ch in m.summary:
+            if ch == "(":
+                depth += 1
+                assert depth <= 1, f"Nested parentheses in summary: {m.summary}"
+            elif ch == ")":
+                depth -= 1

@@ -52,6 +52,7 @@ from app.services.document_parser import build_gap_analysis
 from app.services.gemini_client import (
     UNTRUSTED_XML_BOUNDARY,
     ainvoke_with_retry,
+    format_gemini_error_message,
     is_rate_limit_error,
 )
 from app.services.presets import (
@@ -715,8 +716,9 @@ async def start_session(
                                     "status": 503 if rate_limited else 500,
                                     "retryable": True,
                                     "message": (
-                                        "Gemini API rate limit reached while planning your "
-                                        "interview. Please wait a moment and retry."
+                                        format_gemini_error_message(
+                                            exc, "planning your interview"
+                                        )
                                         if rate_limited
                                         else (
                                             "Could not initialize the interview plan. "
@@ -978,10 +980,22 @@ async def submit_turn(
                                 ),
                             )
 
-                        result_state = await graph.ainvoke(
-                            Command(resume=effective_payload),
-                            config=thread_config,
-                        )
+                        pending_nodes = tuple(getattr(snap, "next", ()) or ())
+                        if "evaluate_turn_and_route" in pending_nodes:
+                            # Prior turn failed after await_candidate_turn checkpointed
+                            # pending_turn_input; overwrite it instead of passing Command(resume)
+                            # which LangGraph ignores outside interrupt().
+                            await graph.aupdate_state(
+                                thread_config,
+                                {"pending_turn_input": effective_payload},
+                                as_node="await_candidate_turn",
+                            )
+                            result_state = await graph.ainvoke(None, config=thread_config)
+                        else:
+                            result_state = await graph.ainvoke(
+                                Command(resume=effective_payload),
+                                config=thread_config,
+                            )
                     except Exception as exc:
                         await stream_db.rollback()
                         if saved_audio_rel_path is not None:
@@ -1001,8 +1015,7 @@ async def submit_turn(
                                     "status": 503 if rate_limited else 500,
                                     "retryable": True,
                                     "message": (
-                                        "Gemini API rate limit reached. Please wait a few seconds "
-                                        "and retry your turn."
+                                        format_gemini_error_message(exc, "processing your turn")
                                         if rate_limited
                                         else "Temporary interviewer error. Please retry your turn."
                                     ),

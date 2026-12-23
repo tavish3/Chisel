@@ -1,3 +1,4 @@
+import logging
 import uuid
 from pathlib import Path
 from typing import Annotated
@@ -12,6 +13,9 @@ from app.db.models import Resume, User
 from app.db.session import get_db
 from app.schemas.session import ResumeResponse
 from app.services.document_parser import parse_resume_bytes
+from app.services.gemini_client import format_gemini_error_message, is_rate_limit_error
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/resumes", tags=["resumes"])
 
@@ -53,9 +57,20 @@ async def upload_resume(
             detail=str(exc),
         ) from exc
     except Exception as exc:
+        if is_rate_limit_error(exc):
+            logger.warning(
+                "Resume parsing hit transient Gemini error for %s: %s",
+                filename,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=format_gemini_error_message(exc, "parsing your resume"),
+            ) from exc
+        logger.exception("Resume parsing failed for %s", filename)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Resume parsing failed: {exc}",
+            detail="Could not parse this resume right now. Please try again.",
         ) from exc
 
     resume_id = uuid.uuid4()

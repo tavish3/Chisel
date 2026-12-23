@@ -150,4 +150,17 @@ describe("SetupPage resume lifecycle", () => {
     await waitFor(() => expect(screen.queryByText("new_resume.pdf")).toBeNull());
     expect(removeSpy).toHaveBeenCalledWith("res-second");
   });
+
+  it("clears the empty-context validation alert when context is entered", async () => {
+    renderSetup();
+    await waitFor(() => expect(presetsApi.list).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: /^Start Interview$/i }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Provide at least one context source");
+
+    const topicInput = screen.getByLabelText(/Focus Topic \/ Target Role/i);
+    fireEvent.change(topicInput, { target: { value: "Backend Engineer" } });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
 });

@@ -105,6 +105,30 @@ def is_rate_limit_error(exc: BaseException) -> bool:
     )
 
 
+def is_unavailable_error(exc: BaseException) -> bool:
+    """Detect transient HTTP 503 UNAVAILABLE or timeout errors (distinct from 429 quota)."""
+    if isinstance(exc, (GoogleTimeoutError, TimeoutError)):
+        return True
+    for attr in ("code", "status_code"):
+        if getattr(exc, attr, None) == 503:
+            return True
+    msg = str(exc).upper()
+    return "503" in msg or "UNAVAILABLE" in msg
+
+
+def format_gemini_error_message(exc: BaseException, action: str) -> str:
+    """Return a user-safe retryable message distinguishing 503 unavailability from 429 quota."""
+    if is_unavailable_error(exc):
+        return (
+            f"The AI service is temporarily unavailable while {action}. "
+            "Please wait a moment and retry."
+        )
+    return (
+        f"Gemini API rate limit reached while {action}. "
+        "Please wait a few seconds and retry."
+    )
+
+
 def _is_structured_output_error(exc: BaseException) -> bool:
     return isinstance(exc, (OutputParserException, ValidationError, json.JSONDecodeError))
 

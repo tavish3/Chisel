@@ -45,6 +45,9 @@ const TARGET_RANK: Record<TargetLevel, number> = {
   lead: 5,
 };
 
+const EMPTY_CONTEXT_ERROR =
+  "Provide at least one context source: select a preset, upload a resume, or enter a topic/JD.";
+
 const LEVEL_LABELS: Record<string, string> = {
   fresher: "Fresher",
   career_switcher: "Career Switcher",
@@ -187,6 +190,12 @@ export function SetupPage({ user }: PageProps) {
 
   const isStretchRole = CANDIDATE_RANK[candidateLevel] < TARGET_RANK[targetLevel];
 
+  useEffect(() => {
+    if (hasAnyContext && formError === EMPTY_CONTEXT_ERROR) {
+      setFormError(null);
+    }
+  }, [hasAnyContext, formError]);
+
   const handleFileSelected = (file: File | undefined) => {
     if (!file) return;
     setFormError(null);
@@ -196,9 +205,7 @@ export function SetupPage({ user }: PageProps) {
   const handleStartInterview = () => {
     setFormError(null);
     if (!hasAnyContext) {
-      setFormError(
-        "Provide at least one context source: select a preset, upload a resume, or enter a topic/JD.",
-      );
+      setFormError(EMPTY_CONTEXT_ERROR);
       return;
     }
 

@@ -6,6 +6,8 @@ interface AcousticRingProps {
   amplitude: number;
   thinkTimeActive: boolean;
   remainingSec: number | null;
+  isPreparing?: boolean;
+  isFinished?: boolean;
 }
 
 function formatCountdown(seconds: number): string {
@@ -20,17 +22,21 @@ export function AcousticRing({
   amplitude,
   thinkTimeActive,
   remainingSec,
+  isPreparing = false,
+  isFinished = false,
 }: AcousticRingProps) {
   const clamped = Math.max(0, Math.min(1, amplitude));
-  const isSpeakingAi = voiceState === "AI_SPEAKING";
+  const isSpeakingAi = !isPreparing && voiceState === "AI_SPEAKING";
   const isListening =
-    voiceState === "LISTENING_NORMAL" ||
-    voiceState === "SOFT_NUDGE_30S" ||
-    voiceState === "GRACE_BUFFER";
-  const isWarning = voiceState === "SOFT_NUDGE_30S" || voiceState === "GRACE_BUFFER";
+    !isPreparing &&
+    (voiceState === "LISTENING_NORMAL" ||
+      voiceState === "SOFT_NUDGE_30S" ||
+      voiceState === "GRACE_BUFFER");
+  const isWarning =
+    !isPreparing && (voiceState === "SOFT_NUDGE_30S" || voiceState === "GRACE_BUFFER");
 
-  const outerRadius = 74 + clamped * 22;
-  const innerRadius = 56 + clamped * 8;
+  const outerRadius = 90 + clamped * 20;
+  const innerRadius = 72 + clamped * 8;
 
   const ringStroke = isSpeakingAi
     ? "#C2412D"
@@ -48,9 +54,12 @@ export function AcousticRing({
         ? "rgba(22, 22, 21, 0.16)"
         : "rgba(229, 224, 214, 0.8)";
 
-  const stateHeading =
-    voiceState === "AI_SPEAKING"
-      ? "Interviewer Speaking"
+  const stateHeading = isPreparing
+    ? "Preparing"
+    : voiceState === "AI_SPEAKING"
+      ? isFinished
+        ? "Closing Remarks"
+        : "Interviewer Speaking"
       : voiceState === "SUBMITTING_TURN"
         ? "Processing Turn"
         : voiceState === "GRACE_BUFFER"
@@ -61,13 +70,43 @@ export function AcousticRing({
               ? thinkTimeActive
                 ? "Think-Time Buffer"
                 : "Listening"
-              : "Standby";
+              : isFinished
+                ? "Complete"
+                : "Standby";
+
+  const centerTitle = isPreparing
+    ? "Preparing"
+    : isSpeakingAi
+      ? "Speaking"
+      : isListening
+        ? "Listening"
+        : voiceState === "SUBMITTING_TURN"
+          ? "Processing"
+          : isFinished
+            ? "Complete"
+            : "Idle";
+
+  const centerSubtitle = isPreparing
+    ? "Just a moment"
+    : isSpeakingAi
+      ? isFinished
+        ? "Closing remarks"
+        : "Interviewer"
+      : isListening
+        ? thinkTimeActive
+          ? "Pause detected"
+          : "Your turn"
+        : voiceState === "SUBMITTING_TURN"
+          ? "Reviewing answer"
+          : isFinished
+            ? "Interview finished"
+            : "Standby";
 
   return (
     <div className="flex flex-col items-center justify-center gap-3 py-4">
-      <div className="relative flex h-[220px] w-[220px] items-center justify-center">
+      <div className="relative flex h-[248px] w-[248px] items-center justify-center">
         <svg
-          viewBox="0 0 220 220"
+          viewBox="0 0 260 260"
           className={cn(
             "h-full w-full transition-transform duration-150",
             isSpeakingAi && "animate-pulse",
@@ -76,17 +115,17 @@ export function AcousticRing({
           aria-label={`Acoustic ring: ${stateHeading}`}
         >
           <circle
-            cx="110"
-            cy="110"
-            r="98"
+            cx="130"
+            cy="130"
+            r="116"
             fill="none"
             stroke="#E5E0D6"
             strokeWidth="1"
             strokeDasharray="3 5"
           />
           <circle
-            cx="110"
-            cy="110"
+            cx="130"
+            cy="130"
             r={outerRadius}
             fill="none"
             stroke={haloStroke}
@@ -94,8 +133,8 @@ export function AcousticRing({
             className="transition-all duration-100"
           />
           <circle
-            cx="110"
-            cy="110"
+            cx="130"
+            cy="130"
             r={innerRadius}
             fill="#FFFFFF"
             stroke={ringStroke}
@@ -104,25 +143,34 @@ export function AcousticRing({
           />
         </svg>
 
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
-          {remainingSec !== null ? (
-            <span
-              data-testid="voice-timer-display"
-              className={cn(
-                "font-mono-tabular text-3xl font-semibold tracking-tight",
-                isWarning ? "text-[var(--signal-amber)]" : "text-[var(--ink-primary)]",
-              )}
-            >
-              {formatCountdown(remainingSec)}
-            </span>
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+          {!isPreparing && remainingSec !== null ? (
+            <>
+              <span
+                data-testid="voice-timer-display"
+                className={cn(
+                  "font-mono-tabular text-3xl font-semibold tracking-tight",
+                  isWarning ? "text-[var(--signal-amber)]" : "text-[var(--ink-primary)]",
+                )}
+              >
+                {formatCountdown(remainingSec)}
+              </span>
+              <span className="mt-1 max-w-[120px] text-[10px] font-medium uppercase leading-tight tracking-[0.1em] text-[var(--ink-secondary)]">
+                {stateHeading}
+              </span>
+            </>
           ) : (
-            <span className="font-mono-tabular text-sm font-semibold uppercase tracking-widest text-[var(--ink-primary)]">
-              {isSpeakingAi ? "TTS" : isListening ? "REC" : "IDLE"}
-            </span>
+            <>
+              <span className="font-mono-tabular text-sm font-semibold uppercase tracking-[0.08em] text-[var(--ink-primary)]">
+                {centerTitle}
+              </span>
+              {centerSubtitle ? (
+                <span className="mt-1 max-w-[120px] text-[10px] font-medium uppercase leading-tight tracking-[0.1em] text-[var(--ink-secondary)]">
+                  {centerSubtitle}
+                </span>
+              ) : null}
+            </>
           )}
-          <span className="mt-1 text-[11px] font-medium uppercase tracking-[0.12em] text-[var(--ink-secondary)]">
-            {stateHeading}
-          </span>
         </div>
       </div>
 

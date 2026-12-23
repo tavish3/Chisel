@@ -42,6 +42,7 @@ const ACTION_BADGE_LABELS: Record<string, string> = {
   hint: "Coach Hint",
   rephrase: "Rephrased",
   timeout_transition: "Time Transition",
+  answer: "Answer",
 };
 
 export function InterviewRoomPage({ user }: PageProps) {
@@ -240,6 +241,81 @@ export function InterviewRoomPage({ user }: PageProps) {
     void vadRef.current?.setMuted(true);
   }, [voiceBufferDiscardNonce]);
 
+  const runStartStream = useCallback(
+    async (targetId: string, modality: "text" | "voice") => {
+      setError(null);
+      setStarting(true);
+      if (modality === "voice") {
+        void ensureVadReady();
+      }
+      let handledVoiceStart = false;
+      try {
+        await sessionsApi.startStream(targetId, {
+          onInterviewerText: (ev) => {
+            const newTurn: SessionTurnItem = {
+              id: `local-${ev.turn_index}`,
+              turn_index: ev.turn_index,
+              phase: ev.phase,
+              question_index: ev.question_index,
+              speaker: "interviewer",
+              action_type: ev.is_probe ? "probe" : "question",
+              transcript: ev.text,
+              word_timestamps: null,
+              audio_path: null,
+              duration_sec: null,
+              scratchpad_snapshot: null,
+              timed_out: false,
+              clarification_quality: null,
+              coach_feedback: null,
+              created_at: new Date().toISOString(),
+            };
+            appendTurn(newTurn);
+            setSessionStatus("in_progress");
+          },
+          onTtsAudio: (ev) => {
+            handledVoiceStart = true;
+            void playInterviewerTts(ev.audio_base64, ev.mime_type);
+          },
+          onTtsFallback: () => {
+            handledVoiceStart = true;
+            activateTtsFallback();
+            void startListeningTurn();
+          },
+          onDone: (ev) => {
+            setProgress(ev.current_phase, ev.current_question_index, ev.difficulty_level);
+          },
+        });
+        const refreshed = await sessionsApi.get(targetId);
+        if (mountedRef.current) {
+          initFromSession(refreshed);
+          if (refreshed.modality === "voice" && !handledVoiceStart) {
+            void startListeningTurn();
+          }
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setError(err instanceof ApiError ? err.message : "Failed to start interview.");
+        }
+      } finally {
+        if (mountedRef.current) {
+          setStarting(false);
+        }
+      }
+    },
+    [
+      activateTtsFallback,
+      appendTurn,
+      ensureVadReady,
+      initFromSession,
+      playInterviewerTts,
+      setError,
+      setProgress,
+      setSessionStatus,
+      setStarting,
+      startListeningTurn,
+    ],
+  );
+
   useEffect(() => {
     if (!id) return;
     let active = true;
@@ -266,64 +342,7 @@ export function InterviewRoomPage({ user }: PageProps) {
 
         if (detail.status === "setup" && startedSessionRef.current !== id) {
           startedSessionRef.current = id;
-          setStarting(true);
-          if (detail.modality === "voice") {
-            beginAiSpeaking();
-            void ensureVadReady();
-          }
-          let handledVoiceStart = false;
-          try {
-            await sessionsApi.startStream(id, {
-              onInterviewerText: (ev) => {
-                const newTurn: SessionTurnItem = {
-                  id: `local-${ev.turn_index}`,
-                  turn_index: ev.turn_index,
-                  phase: ev.phase,
-                  question_index: ev.question_index,
-                  speaker: "interviewer",
-                  action_type: ev.is_probe ? "probe" : "question",
-                  transcript: ev.text,
-                  word_timestamps: null,
-                  audio_path: null,
-                  duration_sec: null,
-                  scratchpad_snapshot: null,
-                  timed_out: false,
-                  clarification_quality: null,
-                  coach_feedback: null,
-                  created_at: new Date().toISOString(),
-                };
-                appendTurn(newTurn);
-                setSessionStatus("in_progress");
-              },
-              onTtsAudio: (ev) => {
-                handledVoiceStart = true;
-                void playInterviewerTts(ev.audio_base64, ev.mime_type);
-              },
-              onTtsFallback: () => {
-                handledVoiceStart = true;
-                activateTtsFallback();
-                void startListeningTurn();
-              },
-              onDone: (ev) => {
-                setProgress(ev.current_phase, ev.current_question_index, ev.difficulty_level);
-              },
-            });
-            const refreshed = await sessionsApi.get(id);
-            if (mountedRef.current) {
-              initFromSession(refreshed);
-              if (refreshed.modality === "voice" && !handledVoiceStart) {
-                void startListeningTurn();
-              }
-            }
-          } catch (err) {
-            if (mountedRef.current) {
-              setError(err instanceof ApiError ? err.message : "Failed to start interview.");
-            }
-          } finally {
-            if (mountedRef.current) {
-              setStarting(false);
-            }
-          }
+          await runStartStream(id, detail.modality);
         } else if (detail.status === "in_progress" && detail.modality === "voice") {
           // Page reload during an active voice interview: keep Repeat disabled until next tts_audio
           void startListeningTurn();
@@ -338,21 +357,7 @@ export function InterviewRoomPage({ user }: PageProps) {
     return () => {
       active = false;
     };
-  }, [
-    id,
-    initFromSession,
-    appendTurn,
-    setProgress,
-    setSessionStatus,
-    setStarting,
-    setError,
-    beginAiSpeaking,
-    activateTtsFallback,
-    ensureVadReady,
-    playInterviewerTts,
-    startListeningTurn,
-    navigate,
-  ]);
+  }, [id, initFromSession, runStartStream, setError, startListeningTurn, navigate]);
 
   const pauseMutation = useMutation({
     mutationFn: () => sessionsApi.pause(id!),
@@ -743,6 +748,14 @@ export function InterviewRoomPage({ user }: PageProps) {
     );
   }
 
+  const handleRetryStart = () => {
+    if (!id || !session || isStarting || session.status !== "setup") return;
+    if (session.modality === "voice") {
+      unlockSharedAudioGesture();
+    }
+    void runStartStream(id, session.modality);
+  };
+
   const totalCore = session.question_plan?.length ?? 0;
   const phaseLabel =
     phase === "warmup"
@@ -751,7 +764,16 @@ export function InterviewRoomPage({ user }: PageProps) {
         ? "Closing · Questions for Us?"
         : phase === "finished"
           ? "Completed"
-          : `Question ${Math.max(1, currentQuestionIndex + 1)} of ${Math.max(1, totalCore)}`;
+          : totalCore === 0
+            ? isStarting
+              ? "Preparing..."
+              : "Not Started"
+            : `Question ${Math.max(1, currentQuestionIndex + 1)} of ${totalCore}`;
+
+  const showTextLatestCoachBanner =
+    session.eval_mode === "coach" &&
+    Boolean(latestCoachFeedback) &&
+    !turns.some((t) => t.coach_feedback === latestCoachFeedback);
 
   const latestInterviewerTurn = [...turns].reverse().find((t) => t.speaker === "interviewer");
   const isVoiceMode = session.modality === "voice";
@@ -862,9 +884,19 @@ export function InterviewRoomPage({ user }: PageProps) {
         {error ? (
           <div
             role="alert"
-            className="rounded-md border border-[#F0C6C5] bg-[var(--signal-red-bg)] px-4 py-2.5 text-xs text-[var(--signal-red)]"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#F0C6C5] bg-[var(--signal-red-bg)] px-4 py-2.5 text-xs text-[var(--signal-red)]"
           >
-            {error}
+            <span>{error}</span>
+            {session.status === "setup" && !isStarting ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleRetryStart}
+              >
+                Retry Start
+              </Button>
+            ) : null}
           </div>
         ) : null}
 
@@ -955,7 +987,9 @@ export function InterviewRoomPage({ user }: PageProps) {
                   voiceState={voiceState}
                   amplitude={ringAmplitude}
                   thinkTimeActive={thinkTimeActive}
-                  remainingSec={remainingSec}
+                  remainingSec={isStarting ? null : remainingSec}
+                  isPreparing={isStarting && turns.length === 0}
+                  isFinished={isFinished}
                 />
 
                 {isStarting && turns.length === 0 ? (
@@ -1157,7 +1191,7 @@ export function InterviewRoomPage({ user }: PageProps) {
                   <div ref={transcriptEndRef} />
                 </div>
 
-                {session.eval_mode === "coach" && latestCoachFeedback ? (
+                {showTextLatestCoachBanner ? (
                   <div className="border-t border-[var(--border-hairline)] bg-[var(--signal-amber-bg)]/60 px-6 py-3 text-xs text-[var(--signal-amber)]">
                     <span className="font-semibold">Latest Coach Feedback: </span>
                     {latestCoachFeedback}

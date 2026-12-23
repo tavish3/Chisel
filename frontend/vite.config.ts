@@ -56,5 +56,21 @@ export default defineConfig({
   },
   build: {
     assetsInlineLimit: 0,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "vendor-codemirror",
+              test: /node_modules[\\/](@uiw[\\/]react-codemirror|@codemirror|@lezer)/,
+            },
+            {
+              name: "vendor-vad",
+              test: /node_modules[\\/](@ricky0123[\\/]vad-web|onnxruntime-web)/,
+            },
+          ],
+        },
+      },
+    },
   },
 });

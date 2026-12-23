@@ -390,6 +390,10 @@ describe("InterviewRoomPage completion UX", () => {
     expect(screen.queryByRole("button", { name: /^Hint \/ Nudge$/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Pause$/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /^End Early$/i })).toBeNull();
+    expect(screen.queryByText("TTS")).toBeNull();
+    expect(screen.queryByText("IDLE")).toBeNull();
+    expect(screen.getByText("Complete")).toBeTruthy();
+    expect(screen.getByText("Interview finished")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Grade & View Report/i }));
     expect(await screen.findByTestId("report-destination")).toBeTruthy();
@@ -486,5 +490,139 @@ describe("InterviewRoomPage completion UX", () => {
     expect(capturedForm!.get("scratchpad_snapshot")).toBe(
       "CREATE INDEX idx_users ON events(user_id);",
     );
+  });
+
+  it("shows Retry Start and avoids Question 1 of 1 flash when /start fails", async () => {
+    const setupSession = makeInProgressSession({
+      id: "sess-start-fail",
+      status: "setup",
+      current_phase: "core",
+      current_question_index: 0,
+      question_plan: [],
+      turns: [],
+    });
+    const startedSession = makeInProgressSession({
+      id: "sess-start-fail",
+      status: "in_progress",
+      current_phase: "core",
+      current_question_index: 0,
+    });
+
+    vi.spyOn(sessionsApi, "get")
+      .mockResolvedValueOnce(setupSession)
+      .mockResolvedValueOnce(startedSession);
+
+    const startSpy = vi
+      .spyOn(sessionsApi, "startStream")
+      .mockRejectedValueOnce(
+        new ApiError(503, "The AI service is temporarily unavailable while planning your interview."),
+      )
+      .mockImplementationOnce(async (_sid, handlers) => {
+        handlers.onInterviewerText?.({
+          turn_index: 0,
+          text: "Walk through dead-letter queues.",
+          phase: "core",
+          question_index: 0,
+          is_probe: false,
+        });
+        handlers.onDone?.({
+          current_phase: "core",
+          current_question_index: 0,
+          difficulty_level: 3,
+        });
+      });
+
+    renderRoom("sess-start-fail");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("temporarily unavailable");
+    expect(screen.queryByText("Question 1 of 1")).toBeNull();
+    expect(screen.getByText("Not Started")).toBeTruthy();
+
+    fireEvent.click(within(alert).getByRole("button", { name: /^Retry Start$/i }));
+    expect(await screen.findByText("Walk through dead-letter queues.")).toBeTruthy();
+    expect(startSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("capitalizes candidate Answer badge and avoids duplicating persisted Coach Note banner", async () => {
+    const withCoachFeedback = makeInProgressSession({
+      turns: [
+        {
+          id: "t-0",
+          turn_index: 0,
+          phase: "core",
+          question_index: 0,
+          speaker: "interviewer",
+          action_type: "question",
+          transcript: "Explain backpressure.",
+          word_timestamps: null,
+          audio_path: null,
+          duration_sec: null,
+          scratchpad_snapshot: null,
+          timed_out: false,
+          clarification_quality: null,
+          coach_feedback: null,
+          created_at: "2026-12-18T00:01:00Z",
+        },
+        {
+          id: "t-1",
+          turn_index: 1,
+          phase: "core",
+          question_index: 0,
+          speaker: "candidate",
+          action_type: "answer",
+          transcript: "We apply bounded queues.",
+          word_timestamps: null,
+          audio_path: null,
+          duration_sec: null,
+          scratchpad_snapshot: null,
+          timed_out: false,
+          clarification_quality: null,
+          coach_feedback: "Good framing; add a concrete drop policy.",
+          created_at: "2026-12-18T00:02:00Z",
+        },
+      ],
+    });
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(withCoachFeedback);
+
+    renderRoom();
+
+    expect(await screen.findByText("Answer")).toBeTruthy();
+    expect(screen.queryByText("answer")).toBeNull();
+    expect(screen.getByText("Good framing; add a concrete drop policy.")).toBeTruthy();
+    expect(screen.queryByText(/Latest Coach Feedback:/i)).toBeNull();
+  });
+
+  it("renders calm Preparing state in Voice Mode while /start is in flight", async () => {
+    let resolveStart: (() => void) | undefined;
+    vi.spyOn(vadModule, "createVadController").mockResolvedValue({
+      stream: {} as MediaStream,
+      setMuted: vi.fn().mockResolvedValue(undefined),
+      destroy: vi.fn().mockResolvedValue(undefined),
+    });
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(
+      makeInProgressSession({
+        id: "sess-voice-prep",
+        status: "setup",
+        modality: "voice",
+        time_limit_sec: 120,
+        question_plan: [],
+        turns: [],
+      }),
+    );
+    vi.spyOn(sessionsApi, "startStream").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+
+    renderRoom("sess-voice-prep");
+
+    expect(await screen.findByRole("img", { name: /Acoustic ring: Preparing/i })).toBeTruthy();
+    expect(screen.queryByText(/Interviewer Speaking/i)).toBeNull();
+    expect(screen.queryByTestId("voice-timer-display")).toBeNull();
+
+    (resolveStart as (() => void) | undefined)?.();
   });
 });

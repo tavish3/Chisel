@@ -58,10 +58,12 @@ export function ShareableScratchpad({
         &ldquo;Share with Interviewer&rdquo; is enabled.
       </div>
 
-      <div className="min-h-[340px] flex-1 overflow-auto font-mono-tabular text-xs">
+      <div className="min-h-[380px] flex-1 overflow-auto font-mono-tabular text-xs">
         <CodeMirror
           value={value}
-          height="380px"
+          height="100%"
+          minHeight="380px"
+          className="h-full [&_.cm-editor]:h-full [&_.cm-scroller]:overflow-auto"
           placeholder="// Sketch system components, pseudo-code, queries, or structured notes..."
           onChange={onChange}
           basicSetup={{
