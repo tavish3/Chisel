@@ -21,8 +21,6 @@ const SAMPLE_PRESETS: PresetsResponse = {
       id: "friendly_peer",
       label: "Peer",
       description: "Warm collaborative peer.",
-      voice_name: "",
-      style: "",
     },
   ],
   company_styles: [{ id: "none", label: "Standard", description: "General engineering loop." }],

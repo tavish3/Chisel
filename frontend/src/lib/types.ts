@@ -70,8 +70,6 @@ export interface PersonaOption {
   id: PersonaType;
   label: string;
   description: string;
-  voice_name: string;
-  style: string;
 }
 
 export interface CompanyStyleOption {
