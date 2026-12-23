@@ -26,6 +26,5 @@ class UserResponse(BaseModel):
     id: uuid.UUID
     email: str
     display_name: str
-    is_demo: bool
 
     model_config = ConfigDict(from_attributes=True)

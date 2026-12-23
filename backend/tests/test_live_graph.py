@@ -42,7 +42,6 @@ async def _live_app_client():
             email=email,
             password_hash=hash_password("testpassword123"),
             display_name="Live Graph Tester",
-            is_demo=False,
         )
         db.add(user)
         await db.commit()

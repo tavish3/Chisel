@@ -12,7 +12,6 @@ const TEST_USER: User = {
   id: "user-1",
   email: "tester@studio.local",
   display_name: "Alex Tester",
-  is_demo: false,
 };
 
 function makeSession(overrides: Partial<SessionDetailResponse> = {}): SessionDetailResponse {

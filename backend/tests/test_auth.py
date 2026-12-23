@@ -6,7 +6,7 @@ from sqlalchemy import delete, text
 
 from app.core.security import AUTH_COOKIE_NAME, create_access_token
 from app.db.models import User
-from app.db.seed_demo import DEMO_EMAIL, ensure_demo_user
+from app.db.seed_demo import DEMO_EMAIL, DEMO_PASSWORD, ensure_demo_user
 from app.db.session import async_session_maker, engine
 from app.main import app
 
@@ -110,7 +110,7 @@ async def test_register_login_cookie_bearer_and_logout() -> None:
             reg_data = reg_resp.json()
             assert reg_data["email"] == email
             assert reg_data["display_name"] == "Phase One Tester"
-            assert reg_data["is_demo"] is False
+            assert "is_demo" not in reg_data
             assert AUTH_COOKIE_NAME in reg_resp.cookies
 
             set_cookie_header = reg_resp.headers.get("set-cookie", "")
@@ -155,6 +155,7 @@ async def test_register_login_cookie_bearer_and_logout() -> None:
             )
             assert login_resp.status_code == 200
             assert login_resp.json()["email"] == email
+            assert "is_demo" not in login_resp.json()
             assert AUTH_COOKIE_NAME in login_resp.cookies
 
             # Bearer header auth on /api/auth/me without cookies
@@ -173,20 +174,27 @@ async def test_register_login_cookie_bearer_and_logout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_demo_login_and_idempotent_seed() -> None:
+async def test_seeded_demo_user_login_and_idempotent_seed() -> None:
     async with async_session_maker() as db:
         first = await ensure_demo_user(db)
         second = await ensure_demo_user(db)
         assert first.id == second.id
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        demo_resp = await client.post("/api/auth/demo")
-        assert demo_resp.status_code == 200
-        demo_data = demo_resp.json()
+        removed_endpoint = await client.post("/api/auth/demo")
+        assert removed_endpoint.status_code == 404
+
+        demo_pw_login = await client.post(
+            "/api/auth/login",
+            json={"email": DEMO_EMAIL, "password": DEMO_PASSWORD},
+        )
+        assert demo_pw_login.status_code == 200
+        demo_data = demo_pw_login.json()
         assert demo_data["email"] == DEMO_EMAIL
-        assert demo_data["is_demo"] is True
-        assert AUTH_COOKIE_NAME in demo_resp.cookies
+        assert "is_demo" not in demo_data
+        assert AUTH_COOKIE_NAME in demo_pw_login.cookies
 
         me_resp = await client.get("/api/auth/me")
         assert me_resp.status_code == 200
         assert me_resp.json()["email"] == DEMO_EMAIL
+        assert "is_demo" not in me_resp.json()

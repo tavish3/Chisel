@@ -48,7 +48,6 @@ const TEST_USER: User = {
   id: "user-v1",
   email: "voice@studio.local",
   display_name: "Voice Tester",
-  is_demo: false,
 };
 
 function makeVoiceReportSession(): SessionDetailResponse {

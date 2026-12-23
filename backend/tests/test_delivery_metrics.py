@@ -323,7 +323,6 @@ async def test_post_interview_voice_runs_pass2_only_on_core_and_aligns_segments(
             email=email,
             password_hash=hash_password("testpassword123"),
             display_name="Voice Eval Tester",
-            is_demo=False,
         )
         db.add(user)
         await db.commit()

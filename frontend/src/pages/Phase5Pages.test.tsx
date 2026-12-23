@@ -26,7 +26,6 @@ const TEST_USER: User = {
   id: "user-p5",
   email: "phase5@studio.local",
   display_name: "Phase 5 Tester",
-  is_demo: false,
 };
 
 function makeSessionSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {

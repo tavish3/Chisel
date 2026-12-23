@@ -26,6 +26,7 @@ from app.db.models import (
 )
 from app.db.seed_demo import (
     DEMO_EMAIL,
+    DEMO_PASSWORD,
     SESSION_ID_BEHAVIORAL_EXAM,
     SESSION_ID_CASE_COACH,
     SESSION_ID_TECH_VOICE_PARENT,
@@ -84,7 +85,6 @@ async def _live_client_with_checkpointer():
             email=email,
             password_hash=hash_password("testpassword123"),
             display_name="Phase 6 Tester",
-            is_demo=False,
         )
         db.add(user)
         await db.commit()
@@ -128,7 +128,7 @@ async def test_seed_demo_idempotency_reports_audio_cues_and_range_206() -> None:
     async with async_session_maker() as db:
         demo_user = await seed_demo_data(db)
         assert demo_user.email == DEMO_EMAIL
-        assert demo_user.is_demo is True
+        assert not hasattr(demo_user, "is_demo")
 
         counts_first = {
             "sessions": int(
@@ -343,9 +343,12 @@ async def test_seed_demo_idempotency_reports_audio_cues_and_range_206() -> None:
                 assert seg["start_ms"] is not None and seg["end_ms"] is not None
                 assert 0 <= seg["start_ms"] < seg["end_ms"]
 
-    # Verify demo login + Range 206 playback + seeded stories/checklist via API
+    # Verify seeded account login + Range 206 playback + seeded stories/checklist via API
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        login = await client.post("/api/auth/demo")
+        login = await client.post(
+            "/api/auth/login",
+            json={"email": DEMO_EMAIL, "password": DEMO_PASSWORD},
+        )
         assert login.status_code == 200
 
         range_resp = await client.get(

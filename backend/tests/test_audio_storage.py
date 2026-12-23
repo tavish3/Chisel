@@ -116,13 +116,11 @@ async def _voice_app_clients():
             email=email_a,
             password_hash=hash_password("testpassword123"),
             display_name="Voice Tester A",
-            is_demo=False,
         )
         user_b = User(
             email=email_b,
             password_hash=hash_password("testpassword123"),
             display_name="Voice Tester B",
-            is_demo=False,
         )
         db.add_all([user_a, user_b])
         await db.commit()

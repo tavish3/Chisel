@@ -24,48 +24,48 @@ All application services run locally via Docker Compose, with persistent storage
 - **Voice or Text Mode** — Choose Voice Mode or Text Mode per session (locked once started).
 - **Flexible Context Input** — Start from any combination of a curated preset, focus topic, pasted job description, custom interview brief, or uploaded `.pdf`/`.docx` resume.
 - **6 Curated Presets** — *Node.js & Backend Engineering*, *Full-Stack React & Python*, *System Design & Architecture*, *FAANG Behavioral (Leadership Principles)*, *Product & Strategy Case Study*, and *HR & Culture Fit Screen*.
-- **Resume Parsing & JD Gap Analysis** — Multimodal `.pdf` and `.docx` parsing auto-detects experience level and cross-references resume skills/projects against the job description to extract matched skills, missing skills, projects to probe, and custom STT vocabulary.
-- **Seniority & Stretch-Role Coaching** — Separate candidate level (`fresher`, `junior`, `mid`, `senior`, `lead`, `career_switcher`) and target level (`intern`, `junior`, `mid`, `senior`, `lead`). When target level exceeds candidate level, grading stays anchored to the target bar with coaching focused on bridging the gap.
+- **Resume Parsing & JD Gap Analysis** — Extracts structure from `.pdf` (layout-aware multimodal parsing) and `.docx` resumes, auto-detects experience level, and cross-references your skills and projects against the job description to surface matched skills, missing skills, projects worth probing, and custom transcription vocabulary.
+- **Seniority & Stretch-Role Coaching** — Configure your current level (`fresher`, `junior`, `mid`, `senior`, `lead`, `career_switcher`) separately from the target role level (`intern`, `junior`, `mid`, `senior`, `lead`). When targeting a higher level, grading stays anchored to the target bar while coaching focuses on bridging the gap.
 - **Round Modes, Personas & Company Styles** —
   - 4 standalone round modes with dedicated 5-pillar rubrics: `behavioral`, `technical`, `case_study`, and `hr_culture`.
   - 4 interviewer personas: *Peer*, *Hiring Manager*, *Startup Founder*, and *Bar Raiser*.
   - 5 company/culture styles: *Standard*, *Big Tech*, *Startup*, *Consulting*, and *Enterprise*.
-- **Exam Mode vs. Coach Mode** — Exam Mode enforces strict grading with no hints and feeds Role Readiness scoring. Coach Mode adds instant per-turn feedback and a **Hint / Nudge** button, kept strictly segregated from Exam analytics.
-- **Length, Warm-Up & Adaptive Controls** — `10m Sprint` (3 Qs), `30m Standard` (6 Qs), or `45m Full` (9 Qs), optional unscored introduction warm-up, and adaptive vs. fixed difficulty (`1..5`).
-- **Voice-Only Timing Controls** — Optional answer time limits (`Untimed`, `60s`, `90s`, `120s`, `180s`) and configurable think-time silence buffer (`5..10s`, default `6s`).
+- **Exam Mode vs. Coach Mode** — Exam Mode applies strict grading with no hints and feeds Role Readiness scoring. Coach Mode adds brief per-turn feedback and a **Hint / Nudge** button, tracked separately from Exam analytics.
+- **Length, Warm-Up & Adaptive Controls** — `10m Sprint` (3 questions), `30m Standard` (6 questions), or `45m Full` (9 questions), an optional unscored introduction warm-up, and adaptive vs. fixed difficulty (`1–5`).
+- **Voice-Only Timing Controls** — Optional answer time limits (`Untimed`, `60s`, `90s`, `120s`, `180s`) and a configurable think-time silence buffer (`5–10s`, default `6s`).
 
 ### Live Interview Room
-- **Stateful Turn Orchestration** — Powered by a checkpointed LangGraph workflow (`live_interview_graph`) with an isolated `interrupt()` node for crash-safe pause/resume and idempotent turn recovery.
-- **Dynamic Probing & Clarifying Questions** — Up to 2 follow-up probes and 2 candidate clarifying questions per core question (enforced deterministically). Smart clarifying questions are recorded and rewarded during grading.
-- **Adaptive Difficulty** — Dynamically escalates or simplifies upcoming core questions around the same competency based on live performance.
-- **Voice Pipeline & Turn Detection** — Client-side Silero VAD (`@ricky0123/vad-web` + `onnxruntime-web`), `MediaRecorder` capture, disk-to-disk `ffmpeg` WebM/Opus remuxing/transcoding, 2-pass `gemini-transcribe-1` STT, and unary Rime Mist v3 TTS playback.
-- **Acoustic Ring, Captions & Controls** — Breathing/reactive SVG acoustic ring, hidden-by-default captions toggle (auto-enabled on `tts_fallback`), client-side **Repeat** (zero extra API calls), **Rephrase**, **T-30s** soft time nudge, **Grace Buffer** (`+8s` safety cap on timeout), and graceful mic-permission error handling.
-- **Shareable Scratchpad** — Slide-out CodeMirror 6 editor for pseudo-code, SQL, architectures, or metric trees. Contents are only sent to the interviewer when **Share with Interviewer** is turned on.
-- **Pause, Resume, Early Exit & Closing Phase** — Safe pausing (freezes timer and discards unsubmitted voice buffer), early exit with a 0-attempted-core-question guard, and a "Questions for Us?" closing phase supporting up to 2 candidate questions.
+- **Stateful Turn Orchestration** — Powered by a checkpointed LangGraph workflow (`live_interview_graph`) with a dedicated pause step (`interrupt()`) so pausing, resuming, and recovering from dropped requests never re-run the LLM or duplicate turns.
+- **Dynamic Probing & Clarifying Questions** — Up to 2 follow-up probes and 2 candidate clarifying questions per core question (enforced deterministically in backend code). Thoughtful clarifying questions are recorded and rewarded during grading.
+- **Adaptive Difficulty** — Dynamically raises or lowers the difficulty of upcoming core questions around the same competency based on how you're doing.
+- **Voice Pipeline & Turn Detection** — Client-side Silero VAD (`@ricky0123/vad-web` + `onnxruntime-web`), `MediaRecorder` capture, server-side `ffmpeg` normalization to seekable WebM/Opus files on disk, two-step `gemini-transcribe-1` speech-to-text (fast vocabulary-biased transcription live, followed by word-timestamped transcription after the session), and complete (non-streaming) 24 kHz mono WAV playback from Rime Mist v3.
+- **Acoustic Ring, Captions & Controls** — Breathing/reactive SVG acoustic ring, hidden-by-default captions toggle (turned on automatically if voice synthesis fails), client-side **Repeat** (replays the last in-memory audio clip with zero extra API calls), **Rephrase**, a 30-second wrap-up nudge, a grace buffer on timeout (waits for your next brief pause, hard-capped at `+8s`), and clear fallback messaging if microphone access is denied.
+- **Shareable Scratchpad** — Slide-out CodeMirror 6 editor for pseudo-code, SQL, system outlines, or metric trees. Contents are only sent to the interviewer when **Share with Interviewer** is turned on.
+- **Pause, Resume, Early Exit & Closing Phase** — Safe pausing (freezes the timer and discards any unsubmitted voice buffer), early exit (skips grading and scores if no core questions were answered), and a "Questions for Us?" closing phase supporting up to 2 candidate questions.
 
 ### Post-Interview Diagnostics & Audio Replay
-- **Parallel Diagnostic Pipeline** — Background `post_interview_graph` runs Pass 2 verbatim STT (Voice Mode) followed by 4 parallel specialists (`rubric_evidence_grader`, `own_voice_rewriter`, `transcript_annotator`, `red_flag_detector`) behind `asyncio.Semaphore(2)`, then sequential synthesis and optional retake diffing. Live progress streams over SSE with replay and keepalive.
-- **Transparent Rubric & Grade Scale** — 5 round-specific pillars scored `0.0–10.0`, converted deterministically to `0–100` and letter grades (`A+` through `F`), plus closing-questions grading.
-- **Evidence-Backed Critique & Own-Voice Rewrites** — Each evaluated core question includes a verified/fuzzy-snapped verbatim transcript quote, *What's Good*, *What's Missing*, *How to Improve*, timeout diagnosis when applicable, and a toggleable **Rewrite in Your Words** built from the candidate's real examples.
-- **Synced Annotated Transcript & Waveform Player** — Color-coded highlights (`strong`, `vague`, `missed`, `neutral`) with diagnostic notes. In Voice Mode, highlights are deterministically aligned to word timestamps so clicking any span seeks and plays the exact moment in `wavesurfer.js` via HTTP `Range` (`206`).
-- **Voice Delivery Metrics** — Core-turn speaking pace (WPM), filler counts and rate (with deterministic position, pause, and punctuation rules for `like` and `actually`), long silences (`> 2.5s`), and rambling/timed-out flags.
-- **Red Flag Detector** — Identifies `badmouthing_employer`, `no_ownership`, `dodged_question`, `missing_metrics`, and `overclaiming` with severity (`warning`/`critical`) and verbatim quotes.
-- **Orphaned Evaluation Recovery** — Sessions stuck in `evaluating` for more than 5 minutes are marked `failed` on startup and expose a **Retry Evaluation** action without losing transcript data.
+- **Parallel Diagnostic Pipeline** — After a session ends, `post_interview_graph` runs in the background: for Voice Mode it first generates exact word-by-word transcripts with timestamps using `gemini-transcribe-1`, then runs 4 specialist LLM steps in parallel (rubric grading, own-voice rewrites, transcript annotations, and red flag detection) capped at 2 concurrent calls via `asyncio.Semaphore(2)` to avoid rate-limit spikes, followed by checklist synthesis and optional retake comparison. Progress streams live over SSE with replay on reconnect and keepalive heartbeats.
+- **Transparent Rubric & Grade Scale** — 5 round-specific pillars scored `0.0–10.0`, converted deterministically to `0–100` and letter grades (`A+` through `F`), plus a grade for your closing questions.
+- **Evidence-Backed Critique & Own-Voice Rewrites** — Each evaluated core question includes a verified quote from your transcript (automatically snapped to the closest exact excerpt if the model slightly paraphrases), *What's Good*, *What's Missing*, *How to Improve*, timeout diagnosis when applicable, and a toggleable **Rewrite in Your Words** built from your actual examples rather than generic textbook prose.
+- **Synced Annotated Transcript & Waveform Player** — Color-coded highlights (`strong`, `vague`, `missed`, `neutral`) with diagnostic notes. In Voice Mode, each highlight is automatically aligned to word timestamps so clicking any phrase jumps straight to that moment in `wavesurfer.js` (served via HTTP byte-range `206` responses).
+- **Voice Delivery Metrics** — Measured across core answers only: speaking pace (WPM), filler counts and rate (with context rules so words like *"like"* and *"actually"* are only counted when used as fillers—at turn boundaries, next to a pause, or next to punctuation), long silences (`> 2.5s`), and rambling/timed-out flags.
+- **Red Flag Detector** — Flags `badmouthing_employer`, `no_ownership`, `dodged_question`, `missing_metrics`, and `overclaiming` with severity (`warning` or `critical`) and supporting transcript quotes.
+- **Stuck Evaluation Recovery** — Any session stuck in `evaluating` for more than 5 minutes is marked `failed` on backend startup and shows a **Retry Evaluation** button without losing your transcript.
 
 ### Retakes & Across-Session Growth
-- **3 Retake Modes (with Comparative Judging)** — Every retake generates a comparative diff against its parent session (`score_delta`, `pillar_deltas`, verified improvements, remaining gaps, verdict).
-  - **Polish Retake** — Replays the exact core questions from the parent session with fixed difficulty.
-  - **Transfer Retake** — Same role/round/persona with fresh questions excluding the parent's prompts.
-  - **Micro-Drill** — Focused 1–2 question session seeded with prior gap notes (excluded from main Trends and Readiness scoring). Offers **Drill Again** if any drilled question scores under `8.0`.
-- **Personal Story Bank** — Full CRUD for STAR anecdotes tagged by behavioral theme and question archetype, plus 1-click **Save to Story Bank** from any archived candidate turn with auto-STAR extraction.
-- **Progress Trends & Role Readiness** — Segregated **Exam** vs. **Coach** Recharts views (Overall Score, Pillar Score Averages when a round type is selected, WPM, and Fillers/min), Exam-only Role Readiness Score (`60%` last 3 + `40%` all-time average) with trend direction badge, and a deduplicated interactive **Role Study Checklist**.
-- **Filterable Session Archive** — Filter by role, round type, modality, eval mode, status, and date range, with pagination, drill-down, Polish/Transfer retake triggers (Micro-Drill from the report), and full cascade deletion (DB rows, audio directory on disk, and LangGraph checkpoint thread).
+- **3 Retake Modes (with Comparative Judging)** — Every retake is compared directly against its parent session, reporting overall and per-pillar score deltas, verified improvements, remaining gaps, and an overall verdict.
+  - **Polish Retake** — Replays the exact core questions from the parent session at fixed difficulty.
+  - **Transfer Retake** — Keeps the same role, round, and persona with fresh questions that avoid repeating the parent's prompts.
+  - **Micro-Drill** — Focused 1–2 question session seeded with your prior gap notes (excluded from main Trends and Readiness scoring so short drills don't skew full-mock averages). Offers **Drill Again** if any drilled question scores under `8.0`.
+- **Personal Story Bank** — Full CRUD for STAR anecdotes tagged by behavioral theme and question archetype, plus 1-click **Save to Story Bank** from any archived candidate turn with automatic STAR extraction.
+- **Progress Trends & Role Readiness** — Separate **Exam** and **Coach** Recharts views (Overall Score, Pillar Score Averages when a specific round type is selected, WPM, and Fillers/min), an Exam-only Role Readiness Score (`60%` last 3 + `40%` all-time average) with a trend direction badge, and a deduplicated interactive **Role Study Checklist**.
+- **Filterable Session Archive** — Filter by role, round type, modality, eval mode, status, and date range, with pagination, report drill-down, Polish/Transfer retake triggers (Micro-Drill launches from the report), and full cascade deletion (DB rows, audio files on disk, and LangGraph checkpoint thread).
 
 ---
 
 ## Demo Account
 
-On container boot, `backend/app/db/seed_demo.py` idempotently seeds a ready-to-explore demo account:
+On container boot, `backend/app/db/seed_demo.py` idempotently seeds a ready-to-explore account:
 
 | Field | Value |
 | :--- | :--- |
@@ -76,14 +76,14 @@ On container boot, `backend/app/db/seed_demo.py` idempotently seeds a ready-to-e
 ### What Comes Pre-Seeded
 - **4 completed sessions** (3 Exam, 1 Coach) across Technical, Behavioral, and Case Study rounds:
   - *Backend Engineer — Technical* (Voice Mode, Exam)
-  - *Backend Engineer — Technical (Polish Retake)* (Voice Mode, Exam — includes `RetakeComparison` showing score, pace, and filler improvements)
+  - *Backend Engineer — Technical (Polish Retake)* (Voice Mode, Exam — includes a retake comparison showing score, pace, and filler-word improvements)
   - *Software Engineer — Behavioral* (Text Mode, Exam)
   - *Product Manager — Case Study* (Text Mode, Coach)
-- **Disk-remuxed `.webm` audio clips** with `Cues` headers and matching `word_timestamps` so `wavesurfer.js` click-to-seek works out of the box.
+- **Seekable `.webm` audio clips** (with cue indexes and matching word timestamps) so `wavesurfer.js` click-to-seek works out of the box.
 - **3 STAR stories** in the Personal Story Bank.
 - **5 study checklist items** tied to the seeded roles.
 
-> **Note:** The `/login` screen accepts these credentials in the standard **Sign In** form (and the backend also exposes `POST /api/auth/demo` for programmatic demo sign-in).
+> **Note:** This is a standard user account with no special auth flags or separate endpoint—sign in with these credentials in the regular **Sign In** form on `/login`.
 
 ---
 
@@ -92,8 +92,8 @@ On container boot, `backend/app/db/seed_demo.py` idempotently seeds a ready-to-e
 ### External Services
 | Service | Purpose | Configuration |
 | :--- | :--- | :--- |
-| **Google Gemini API** (AI Studio) | Core LLM (`gemini-3.5-flash-lite`) with explicit stage-calibrated `thinking_level` (`minimal`, `low`, `medium`, `high`) and **no model fallbacks**; 2-pass Speech-to-Text (`gemini-transcribe-1`, `v1beta` Interactions API) | `GEMINI_API_KEY` |
-| **Rime Mist v3 HTTP API** | Sole Text-to-Speech provider (`POST https://mist.api.rime.ai/`) returning unary 24 kHz mono `audio/wav` with 4 persona speakers (`blossom`, `gulch`, `ironwood`, `falcon`; fallback `luna`), `<= 950`-char chunking + WAV stitching, and **no secondary TTS fallback** (falls back to captions on error) | `RIME_API_KEY`, `RIME_TTS_URL` |
+| **Google Gemini API** (AI Studio) | Core LLM (`gemini-3.5-flash-lite`) with explicit per-stage `thinking_level` (`minimal`, `low`, `medium`, `high`) and **no model fallbacks**; Speech-to-Text (`gemini-transcribe-1`, `v1beta` Interactions API) for live transcription and post-interview word timestamps | `GEMINI_API_KEY` |
+| **Rime Mist v3 HTTP API** | Sole Text-to-Speech provider (`POST https://mist.api.rime.ai/`), returning complete 24 kHz mono `audio/wav` with 4 persona voices (`blossom`, `gulch`, `ironwood`, `falcon`; fallback `luna`), automatic `<= 950`-char chunking + WAV stitching, and **no secondary TTS fallback** (switches to captions on error) | `RIME_API_KEY`, `RIME_TTS_URL` |
 | **LangSmith** *(optional)* | Trace observability for LangChain/LangGraph workflows | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` |
 
 ### Application Stack
@@ -113,12 +113,12 @@ On container boot, `backend/app/db/seed_demo.py` idempotently seeds a ready-to-e
 
 ```text
 Browser (http://localhost:5173)
-  │  React 19 + Vite (COOP/COEP for Silero VAD WASM, /api proxy with no SSE timeout)
+  │  React 19 + Vite (COOP/COEP headers for Silero VAD WASM, /api proxy with no SSE timeout)
   ▼
 FastAPI Backend (single-worker Uvicorn, :8000)
-  ├── REST + SSE API (/api/*, HttpOnly JWT cookie auth + optional Bearer token)
+  ├── REST + SSE API (/api/*, HttpOnly JWT cookie auth + optional Bearer token for tests)
   ├── live_interview_graph (LangGraph + AsyncPostgresSaver checkpointing)
-  ├── post_interview_graph (BackgroundTasks: Pass 2 STT -> 4 parallel specialists -> synthesis)
+  ├── post_interview_graph (BackgroundTasks: word-level STT -> 4 parallel specialists -> synthesis)
   ├── External APIs: Gemini API (Core LLM + STT) & Rime Mist v3 (TTS)
   └── LocalStorageProvider (/app/data <- ./storage bind mount, ffmpeg/ffprobe, Range 206 audio)
   │
@@ -126,7 +126,7 @@ FastAPI Backend (single-worker Uvicorn, :8000)
 PostgreSQL 16 (pgvector/pgvector:pg16, :5432, pg_data volume)
 ```
 
-- **Backend entrypoint (`backend/entrypoint.sh`)** automatically waits for PostgreSQL, runs `alembic upgrade head`, executes the idempotent `seed_demo.py` script, and starts Uvicorn in single-worker mode (so the in-memory SSE progress buffer and per-session `asyncio.Lock` map remain consistent).
+- **Backend entrypoint (`backend/entrypoint.sh`)** waits for PostgreSQL, runs `alembic upgrade head`, runs `seed_demo.py` idempotently, and starts Uvicorn as a single worker (so in-memory evaluation progress buffers and per-session turn locks stay consistent).
 - **Persistence:** Database records live in the `pg_data` Docker volume; uploaded resumes and `.webm` recordings live in `./storage` on the host.
 
 ---
@@ -272,19 +272,19 @@ npx playwright test
 .
 ├── compose.yaml                              # 3-container local stack (postgres, backend, frontend)
 ├── .env.example                              # Environment variable template
-├── storage/                                  # Persisted resumes & remuxed .webm clips (created at runtime; gitignored)
+├── storage/                                  # Persisted resumes & seekable .webm clips (created at runtime; gitignored)
 ├── backend/
 │   ├── Dockerfile                            # Python 3.12 + uv + ffmpeg
 │   ├── entrypoint.sh                         # DB wait, Alembic migrate, demo seed, single-worker Uvicorn
 │   ├── pyproject.toml                        # Dependencies & pytest/ruff config
-│   ├── alembic/                              # Database migrations (0001_initial_schema.py)
+│   ├── alembic/                              # Database migrations (0001_initial_schema, 0002_remove_is_demo)
 │   ├── app/
 │   │   ├── main.py                           # FastAPI app, lifespan (checkpointer, TTS client, orphan recovery)
 │   │   ├── api/                              # REST & SSE routes (health, auth, presets, resumes, sessions, audio, analytics, stories, checklist)
 │   │   ├── core/                             # Config, JWT security, SSE event bus, LocalStorageProvider
 │   │   ├── db/                               # Async SQLAlchemy engine, ORM models, idempotent seed_demo.py
 │   │   ├── graphs/
-│   │   │   ├── live_interview/               # Stateful turn graph with isolated interrupt() node
+│   │   │   ├── live_interview/               # Stateful turn graph with dedicated pause (interrupt()) node
 │   │   │   └── post_interview/               # Parallel diagnostic fan-out & synthesis graph
 │   │   ├── schemas/                          # Pydantic v2 API & structured LLM schemas
 │   │   └── services/                         # gemini_client, stt_service, tts_service, document_parser, delivery_metrics, presets
@@ -307,10 +307,10 @@ npx playwright test
 ## Troubleshooting & Notes
 
 - **No microphone / VAD error in Voice Mode:** Confirm you are visiting `http://localhost:5173`, microphone permissions are allowed in the browser, and no browser extension is blocking `Cross-Origin-Embedder-Policy: require-corp` resources under `/libs/`.
-- **TTS falls back to captions automatically:** Check that `RIME_API_KEY` is set in `.env` and valid. On `429` or transient `5xx`/timeouts, Chisel retries 3 times with jittered backoff before emitting `tts_fallback`; on missing key or non-`429` `4xx`, it fails fast to captions.
-- **No TTS audio caching:** Per design, interviewer TTS audio is synthesized live and held only in client memory (so **Repeat** is disabled after a page reload or Resume until the next prompt arrives).
+- **TTS falls back to captions automatically:** Check that `RIME_API_KEY` is set in `.env` and valid. On `429`, `5xx`, or timeouts, Chisel retries 3 times with jittered backoff before switching to captions (`tts_fallback`); if the key is missing or Rime returns another `4xx` error, it falls back to captions immediately.
+- **No TTS audio caching:** By design, interviewer audio is synthesized live and kept only in browser memory, so **Repeat** is disabled after a page reload or Resume until the next prompt arrives.
 - **Gemini `403` / free-tier errors:** Make sure `GEMINI_API_KEY` was created directly inside Google AI Studio.
-- **Single-worker backend requirement:** Keep Uvicorn running as a single worker (`--workers` is intentionally omitted) because evaluation SSE replay buffers and per-session turn locks are stored in process memory.
+- **Single-worker backend requirement:** Keep Uvicorn running as a single worker (`--workers` is intentionally omitted) because in-memory evaluation progress buffers and per-session turn locks live in process memory.
 
 ---
 

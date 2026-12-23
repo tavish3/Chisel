@@ -12,7 +12,6 @@ const TEST_USER: User = {
   id: "user-setup-1",
   email: "setup@studio.local",
   display_name: "Setup Tester",
-  is_demo: false,
 };
 
 const SAMPLE_PRESETS: PresetsResponse = {

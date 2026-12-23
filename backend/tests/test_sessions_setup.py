@@ -38,7 +38,6 @@ async def _authed_client():
             email=email,
             password_hash=hash_password("testpassword123"),
             display_name="Setup Tester",
-            is_demo=False,
         )
         db.add(user)
         await db.commit()

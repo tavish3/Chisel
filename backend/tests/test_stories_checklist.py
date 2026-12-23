@@ -28,13 +28,11 @@ async def _authed_clients():
             email=email_a,
             password_hash=hash_password("testpassword123"),
             display_name="Story Tester A",
-            is_demo=False,
         )
         user_b = User(
             email=email_b,
             password_hash=hash_password("testpassword123"),
             display_name="Story Tester B",
-            is_demo=False,
         )
         db.add_all([user_a, user_b])
         await db.commit()

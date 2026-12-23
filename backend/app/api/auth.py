@@ -13,7 +13,6 @@ from app.core.security import (
     verify_password,
 )
 from app.db.models import User
-from app.db.seed_demo import ensure_demo_user
 from app.db.session import get_db
 from app.schemas.auth import LoginRequest, RegisterRequest, UserResponse
 
@@ -38,7 +37,6 @@ async def register(
         email=normalized_email,
         password_hash=hash_password(payload.password),
         display_name=payload.display_name,
-        is_demo=False,
     )
     db.add(user)
     await db.commit()
@@ -64,17 +62,6 @@ async def login(
             detail="Invalid email or password",
         )
 
-    token = create_access_token(user.id)
-    set_auth_cookie(response, token)
-    return user
-
-
-@router.post("/demo", response_model=UserResponse)
-async def demo_login(
-    response: Response,
-    db: Annotated[AsyncSession, Depends(get_db)],
-) -> User:
-    user = await ensure_demo_user(db)
     token = create_access_token(user.id)
     set_auth_cookie(response, token)
     return user

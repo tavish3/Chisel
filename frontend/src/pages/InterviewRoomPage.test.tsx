@@ -14,7 +14,6 @@ const TEST_USER: User = {
   id: "user-room",
   email: "room@studio.local",
   display_name: "Alex Candidate",
-  is_demo: false,
 };
 
 function makeInProgressSession(

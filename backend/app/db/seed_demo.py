@@ -124,7 +124,6 @@ async def ensure_demo_user(db: AsyncSession) -> User:
         email=DEMO_EMAIL,
         password_hash=hash_password(DEMO_PASSWORD),
         display_name=DEMO_DISPLAY_NAME,
-        is_demo=True,
     )
     db.add(demo_user)
     await db.commit()

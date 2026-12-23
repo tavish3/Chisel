@@ -228,7 +228,6 @@ export const authApi = {
     apiFetch<User>("/api/auth/login", { method: "POST", body: payload }),
   register: (payload: RegisterRequest) =>
     apiFetch<User>("/api/auth/register", { method: "POST", body: payload }),
-  demo: () => apiFetch<User>("/api/auth/demo", { method: "POST" }),
   logout: () => apiFetch<{ status: string }>("/api/auth/logout", { method: "POST" }),
 };
 

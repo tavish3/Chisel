@@ -2,7 +2,6 @@ export interface User {
   id: string;
   email: string;
   display_name: string;
-  is_demo: boolean;
 }
 
 export interface RegisterRequest {

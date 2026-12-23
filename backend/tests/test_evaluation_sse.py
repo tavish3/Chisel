@@ -50,13 +50,11 @@ async def _app_with_checkpointer():
             email=email,
             password_hash=hash_password("testpassword123"),
             display_name="SSE Tester",
-            is_demo=False,
         )
         other = User(
             email=email_other,
             password_hash=hash_password("testpassword123"),
             display_name="Other User",
-            is_demo=False,
         )
         db.add_all([user, other])
         await db.commit()

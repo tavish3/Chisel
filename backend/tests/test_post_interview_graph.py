@@ -114,7 +114,6 @@ async def test_post_interview_graph_semaphore_fuzzy_snap_timeout_and_checklist_d
             email=email,
             password_hash=hash_password("testpassword123"),
             display_name="Phase 3 Tester",
-            is_demo=False,
         )
         db.add(user)
         await db.commit()
