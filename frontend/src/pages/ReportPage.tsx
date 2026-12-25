@@ -69,7 +69,7 @@ const RED_FLAG_LABELS: Record<string, string> = {
 const PIPELINE_STEPS: Array<{ key: EvaluationProgressEvent["step"]; label: string }> = [
   { key: "audio_delivery", label: "Preparing Transcript & Pacing" },
   { key: "rubric_grading", label: "Rubric & Evidence Grading" },
-  { key: "rewrites", label: "Own-Voice Answer Rewrites" },
+  { key: "rewrites", label: "Answer Rewrites" },
   { key: "annotations", label: "Line-by-Line Transcript Annotations" },
   { key: "red_flags", label: "Red Flag Scan" },
   { key: "retake_diff", label: "Comparing Against Parent Session" },
